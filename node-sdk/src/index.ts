@@ -3,6 +3,7 @@ import { PviumHttpClient, PviumSdkConfig } from "./client";
 import { PviumInviteService } from "./invites";
 import { PviumOAuth } from "./oauth";
 import { PviumPayoutService } from "./payout";
+import { PviumP2idService } from "./p2id";
 export {
   PviumApiError,
   getPviumAuthErrorCode,
@@ -110,6 +111,7 @@ export { PviumInviteService } from "./invites";
 export {
   computeSigningKeyAuthorizationHash,
   computeScheduledPayoutHash,
+  computePayoutSnapshotHash,
   createPayoutNonce,
   generateInstantPayoutHash,
   IsPoolPayoutType,
@@ -151,10 +153,14 @@ export type {
   PayoutCurrencyInput,
   PayoutFinalizeOptions,
   PayoutFundingCall,
+  PayoutFundingContracts,
   PayoutListQuery,
   PayoutMessageSignature,
   PayoutMessageSigner,
   PayoutPayment,
+  PayoutIdentityReceiver,
+  CreatePayoutPaymentInput,
+  CreatePayoutPaymentWithoutTokenInput,
   PayoutPaymentsListQuery,
   PayoutPayabilityIdentity,
   PayoutPayabilityBlocker,
@@ -192,6 +198,7 @@ export class PviumSdk {
   readonly invites: PviumInviteService;
   readonly oauth: PviumOAuth;
   readonly payout: PviumPayoutService;
+  readonly p2id: PviumP2idService;
 
   constructor(config: PviumSdkConfig) {
     this.http = new PviumHttpClient(config);
@@ -199,6 +206,7 @@ export class PviumSdk {
     this.invites = new PviumInviteService(this.http, config);
     this.oauth = new PviumOAuth(this.http, config);
     this.payout = new PviumPayoutService(this.http, config);
+    this.p2id = new PviumP2idService(config);
   }
 
   static init(config: PviumSdkConfig): PviumSdk {
@@ -206,3 +214,34 @@ export class PviumSdk {
   }
 }
 export { P2ID_IDENTITY_TYPES } from './payout';
+export {
+  PviumP2idService,
+  buildP2idFundingTransaction,
+  DEFAULT_P2ID_REFUND_WINDOW_SECONDS,
+  P2ID_FACTORY_FUNDING_ABI,
+} from './p2id';
+export type { BuildP2idFundingTransactionParams } from './p2id';
+export {
+  buildPayoutFundingTransaction,
+  sendFundingPlan,
+  toExecutableFundingPlan,
+  p2idEnvironmentForChain,
+  UNIVERSAL_DEX_ROUTER_FUNDING_ABI,
+  ERC20_APPROVE_ABI,
+  ZERO_ADDRESS,
+  ZERO_BYTES32,
+} from './funding';
+export type {
+  BuildPayoutFundingTransactionParams,
+  EvmTransactionRequest,
+  EvmTransactionSender,
+  ExecutableFundingPlan,
+  FundingSendOptions,
+  FundingSendResult,
+  FundingSwapSummary,
+  FundingTransactionCall,
+  FundingTransactionPlan,
+  InstantFundingPayout,
+  PayoutFundingType,
+  SentTransaction,
+} from './funding';

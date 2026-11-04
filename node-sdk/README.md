@@ -616,6 +616,175 @@ browser apps should pass wallet signing callbacks instead.
 Single-payout responses are returned as payout intent objects. Payout fields are
 available at the top level and helper methods can be called directly.
 
+### Pay by identity (P2ID)
+
+A payment `receiver` can be an **identity** instead of a wallet address. The SDK
+derives the recipient's **P2ID vault** — a deterministic pay-to-identity address —
+and the backend re-derives and verifies it, so you can pay people who are not on
+Pvium yet; they claim later by proving control of the identity. P2ID is an open
+standard — see [p2id.org](https://p2id.org) for the protocol.
+
+Supported identity types: `email`, `x`, `github`, `discord`, `telegram`.
+
+```ts
+const payoutIntent = await pvium.payout.create({
+  type: 'Scheduled',
+  chain: 'base',
+  complianceMode: 'Open', // identity receivers require Open compliance
+  payoutCurrency: 'usdc',
+  payments: [
+    { receiver: { identityType: 'github', identityValue: 'octocat' }, amount: 5 },
+    { receiver: { identityType: 'email', identityValue: 'alice@example.com' }, amount: 5 },
+    { receiver: '0x742d35Cc6634C0532925a3b844Bc454e4438f44e', amount: 5 }, // plain addresses still work
+  ],
+});
+
+// finalize resolves to an object exposing BOTH ways to fund the batch:
+const { fundingUrl, fundingTransaction } = await payoutIntent.finalize(
+  process.env.PVIUM_SIGNER_PRIVATE_KEY!,
+);
+// fundingUrl       → hosted payer page (manual)
+// fundingTransaction → unsigned tx to sign yourself (automatable)
+// See "Funding a payout" below for how to send fundingTransaction.
+```
+
+Identity receivers are deterministic "pay this identity's vault". To instead pay a
+recipient who is already a Pvium user to their existing wallet, use
+`payout.resolveRecipients(...)` to look up their wallet rather than an identity
+receiver.
+
+To guard the draft between create and finalize, capture `payoutIntent.snapshotHash()`
+right after `create` and compare it against `(await pvium.payout.get(id)).snapshotHash()`
+before signing — a mismatch means the draft's payments changed.
+
+### Funding a payout (URL or on-chain transaction)
+
+`finalize` (and `createFinalized`) resolve to a `PayoutFinalization` object that carries
+**two ways to fund the same batch** — pick whichever suits your app:
+
+- **`fundingUrl`** — a hosted payer-facing page. Open it; the payer funds with their
+  own wallet. No chain plumbing on your side.
+- **`fundingTransaction`** — the same funding, as an **unsigned transaction** (`{ approve?, call }`)
+  you sign and broadcast yourself. The automatable path. Present on EVM chains when the
+  funding contracts resolve for the chain; otherwise `undefined` (fall back to the URL).
+
+```ts
+const finalized = await payoutIntent.finalize(process.env.PVIUM_SIGNER_PRIVATE_KEY!);
+// finalized.fundingUrl          → string (manual)
+// finalized.fundingTransaction  → { approve?, call } | undefined (automatable)
+
+console.log(finalized.fundingUrl); // manual
+
+const tx = finalized.fundingTransaction; // automatable (EVM chains, when contracts resolve)
+if (tx) {
+  if (tx.approve) await wallet.sendTransaction({ to: tx.approve.to, data: tx.approve.data });
+  await wallet.sendTransaction({ to: tx.call.to, data: tx.call.data, value: tx.call.value });
+}
+```
+
+The SDK has no chain provider, so it never broadcasts — it returns the transaction(s)
+to sign. For ERC-20 funding, send `approve` first only if the funder's current
+allowance to the spender is below the amount (check that with your own provider);
+native funding omits `approve` and carries the amount in `call.value`. The funding
+transaction is built by `pvium.payout.createFundingTransaction(...)`, the single
+source of truth for the calldata (contract addresses are resolved from platform
+settings per chain), which you can also call directly.
+
+### Pay a P2ID identity directly
+
+To fund an identity's vault on-chain **without** going through the payout rails (a
+tracked, refundable deposit through the P2ID vault factory), build the transaction
+with `pvium.p2id.fundIdentity(...)`:
+
+```ts
+const { approve, call } = pvium.p2id.fundIdentity({
+  identityType: 'github',
+  identityValue: 'octocat',
+  token: usdcAddress,                    // omit for the chain's native coin
+  amount: 5_000_000n,                    // base units (5 USDC at 6 decimals)
+  refundWindowSeconds: 7 * 24 * 60 * 60, // if unclaimed, the funder can reclaim after 7 days
+});
+```
+
+This is a **tracked, refundable deposit**: funds sit in the identity's vault until the
+recipient claims them by proving the identity. `refundWindowSeconds` sets how long the
+funder must wait before reclaiming an **unclaimed** deposit — it defaults to 7 days
+(`DEFAULT_P2ID_REFUND_WINDOW_SECONDS`) and must sit within the factory's own min/max (the
+factory clamps on-chain). Pass a `verifier` to pin a custom funding verifier (otherwise the
+factory's default verifier is used), and `environment`/`chain` to override the P2ID
+environment (it defaults to the SDK's).
+
+`fundIdentity` returns a plan with the unsigned transaction descriptors **and** a `send`
+convenience. The SDK has no provider, so **you** broadcast — either let `send` drive it with
+a signer you pass, or send the descriptors yourself.
+
+The plan is `{ approve?, call, send }`, and each descriptor is:
+
+```ts
+// { to, data, value, chainId?, functionName, abi, args }
+//   to        contract to call  (approve.to → the ERC-20 token; call.to → the P2ID factory)
+//   data      ABI-encoded calldata
+//   value     native value as a decimal string ('0' for ERC-20; the amount for native)
+```
+
+- **`approve`** is present only for **ERC-20** funding; its spender is the **factory**
+  (`call.to`). Send it before `call`, and wait for it to mine.
+- **`call`** is the `fund` / `fundWith` transaction. For **native** funding there is no
+  `approve` and the amount rides in `call.value`.
+
+**Option (a) — let the SDK broadcast it with your signer.** `send` accepts an ethers-style
+signer (a connected `Wallet`/`Signer`) **or** a `(tx) => txHash` function. It sends `approve`
+(if needed) and waits for it to mine, then sends `call`:
+
+```ts
+import { Wallet, JsonRpcProvider } from 'ethers';
+
+const wallet = new Wallet(process.env.FUNDER_PRIVATE_KEY!, new JsonRpcProvider(RPC_URL));
+
+const plan = pvium.p2id.fundIdentity({
+  identityType: 'github',
+  identityValue: 'octocat',
+  token: usdcAddress,
+  amount: 5_000_000n,
+  refundWindowSeconds: 7 * 24 * 60 * 60, // reclaimable after 7 days if unclaimed
+});
+
+const { approveHash, hash } = await plan.send(wallet);
+// With an ethers signer, send() reads the current allowance and skips `approve` when it is
+// already sufficient. Pass { skipApprove: true } to force-skip, or { confirmations } to wait longer.
+// The factory emits `Funded`; the recipient claims later by proving the identity.
+```
+
+Or hand it a custom signing/broadcast function instead of a signer:
+
+```ts
+await plan.send(async (tx) => {
+  // tx = { to, data, value: bigint, chainId? } — sign + broadcast however you like
+  const hash = await myWallet.send(tx);
+  return hash; // make this resolve only once mined, so `approve` lands before `call`
+});
+```
+
+**Option (b) — send the descriptors yourself** (full control, or a non-ethers stack):
+
+```ts
+if (plan.approve) {
+  const tx = await wallet.sendTransaction({ to: plan.approve.to, data: plan.approve.data });
+  await tx.wait(); // must be mined before the factory can pull the tokens
+}
+const fundTx = await wallet.sendTransaction({
+  to: plan.call.to,
+  data: plan.call.data,
+  value: BigInt(plan.call.value), // '0' for ERC-20, the amount for native
+});
+await fundTx.wait();
+```
+
+If the funder is a multisig (e.g. a Safe), don't use `send` or EOA transactions — feed the
+same `{ to, value, data }` descriptors into your Safe flow (batch `approve` + `call` into one
+SafeTx so owners sign once). The identity hash and factory address are derived from
+`@pvium/p2id-core`.
+
 ### Check recipient payability (read-only)
 
 ```ts
@@ -684,7 +853,10 @@ const payoutIntent = await pvium.payout.create({
   ],
 });
 
-await payoutIntent.finalize(process.env.PVIUM_SIGNER_PRIVATE_KEY!);
+// finalize returns { fundingUrl, fundingTransaction, ... } — fund via either.
+const { fundingUrl, fundingTransaction } = await payoutIntent.finalize(
+  process.env.PVIUM_SIGNER_PRIVATE_KEY!,
+);
 ```
 
 ### Scheduled Payouts
@@ -715,7 +887,8 @@ const finalized = await payoutIntent.finalize(
   process.env.PVIUM_SIGNER_PRIVATE_KEY!,
 );
 
-console.log(finalized.fundingUrl);
+console.log(finalized.fundingUrl); // hosted payer page
+console.log(finalized.fundingTransaction); // unsigned { approve?, call } to sign yourself
 ```
 
 ### Milestone Payouts
@@ -758,7 +931,7 @@ const finalizedCommitment = await commitment.finalize(
   process.env.PVIUM_SIGNER_PRIVATE_KEY!,
 );
 
-console.log(finalizedCommitment.fundingUrl);
+console.log(finalizedCommitment.fundingUrl); // or finalizedCommitment.fundingTransaction to sign yourself
 ```
 
 ### Dynamic Pool Payouts
