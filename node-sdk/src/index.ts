@@ -114,6 +114,9 @@ export {
   computePayoutSnapshotHash,
   createPayoutNonce,
   generateInstantPayoutHash,
+  buildPayoutClaimTransaction,
+  payoutClaimParamsFromRow,
+  UNIVERSAL_DEX_ROUTER_CLAIM_ABI,
   IsPoolPayoutType,
   PayoutFinalization,
   PayoutIntent,
@@ -154,6 +157,13 @@ export type {
   PayoutFinalizeOptions,
   PayoutFundingCall,
   PayoutFundingContracts,
+  BuildPayoutClaimTransactionParams,
+  PayoutClaimBundle,
+  PayoutClaimSignerAuthorization,
+  PayoutEscrowClaimData,
+  PayoutClaimRow,
+  PayoutClaimRowPayment,
+  PayoutClaimParamsFromRow,
   PayoutListQuery,
   PayoutMessageSignature,
   PayoutMessageSigner,
@@ -217,14 +227,22 @@ export { P2ID_IDENTITY_TYPES } from './payout';
 export {
   PviumP2idService,
   buildP2idFundingTransaction,
+  buildP2idClaimTransaction,
+  encodeVaultProof,
   DEFAULT_P2ID_REFUND_WINDOW_SECONDS,
   P2ID_FACTORY_FUNDING_ABI,
+  P2ID_VAULT_CLAIM_ABI,
+  P2ID_FACTORY_DEPLOY_ABI,
 } from './p2id';
-export type { BuildP2idFundingTransactionParams } from './p2id';
+export type {
+  BuildP2idFundingTransactionParams,
+  BuildP2idClaimTransactionParams,
+  P2idClaimBundle,
+  P2idClaimProof,
+  P2idAttestation,
+} from './p2id';
 export {
   buildPayoutFundingTransaction,
-  sendFundingPlan,
-  toExecutableFundingPlan,
   p2idEnvironmentForChain,
   UNIVERSAL_DEX_ROUTER_FUNDING_ABI,
   ERC20_APPROVE_ABI,
@@ -233,15 +251,17 @@ export {
 } from './funding';
 export type {
   BuildPayoutFundingTransactionParams,
+  BundleSendOptions,
   EvmTransactionRequest,
   EvmTransactionSender,
-  ExecutableFundingPlan,
-  FundingSendOptions,
-  FundingSendResult,
   FundingSwapSummary,
-  FundingTransactionCall,
-  FundingTransactionPlan,
+  FundingTransactionBundle,
   InstantFundingPayout,
   PayoutFundingType,
   SentTransaction,
+  TransactionBundle,
+  TransactionBundleResult,
+  TransactionCall,
 } from './funding';
+
+export type * from './p2id-subscriptions';

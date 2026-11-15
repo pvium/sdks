@@ -347,8 +347,9 @@ test('fundIdentity().send: function sender broadcasts approve then call, returns
   assert.equal(getAddress(sent[0].to), getAddress(USDC), 'approve targets the token');
   assert.equal(getAddress(sent[1].to), getAddress(plan.call.to), 'call targets the factory');
   assert.equal(typeof sent[0].value, 'bigint', 'value is a bigint for the sender');
-  assert.equal(res.approveHash, '0xhash0');
-  assert.equal(res.hash, '0xhash1');
+  assert.deepEqual(res.hashes, ['0xhash0', '0xhash1'], 'returns approve + call hashes in order');
+  // the bundle also exposes the raw ordered transactions (for Safe/manual use)
+  assert.equal(plan.transactions.length, 2);
 });
 
 test('fundIdentity().send: skipApprove sends only the call', async () => {
@@ -362,8 +363,7 @@ test('fundIdentity().send: skipApprove sends only the call', async () => {
   const sent = [];
   const res = await plan.send(async (tx) => { sent.push(tx); return '0xonly'; }, { skipApprove: true });
   assert.equal(sent.length, 1, 'only the call');
-  assert.equal(res.approveHash, undefined);
-  assert.equal(res.hash, '0xonly');
+  assert.deepEqual(res.hashes, ['0xonly']);
 });
 
 test('fundIdentity().send: native funding sends only the call (no approve)', async () => {
@@ -378,7 +378,7 @@ test('fundIdentity().send: native funding sends only the call (no approve)', asy
   const res = await plan.send(async (tx) => { sent.push(tx); return '0xnative'; });
   assert.equal(sent.length, 1);
   assert.equal(sent[0].value, 1_000_000_000_000_000_000n, 'native value carried on the call');
-  assert.equal(res.hash, '0xnative');
+  assert.deepEqual(res.hashes, ['0xnative']);
 });
 
 test('fundIdentity().send: ethers-style signer uses sendTransaction and waits', async () => {
@@ -401,6 +401,5 @@ test('fundIdentity().send: ethers-style signer uses sendTransaction and waits', 
   const res = await plan.send(signer, { confirmations: 2 });
   assert.equal(calls.length, 2);
   assert.ok(waited >= 1, 'waited for the approve to mine');
-  assert.equal(res.approveHash, '0xsig1');
-  assert.equal(res.hash, '0xsig2');
+  assert.deepEqual(res.hashes, ['0xsig1', '0xsig2']);
 });

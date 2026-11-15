@@ -1,23 +1,46 @@
-import { Interface, getAddress } from 'ethers';
+import {
+  AbiCoder,
+  Interface,
+  getAddress,
+  getBytes,
+  hexlify,
+  zeroPadValue,
+} from 'ethers';
 import {
   identityHash as p2idIdentityHash,
+  p2idAddress,
   p2idScheme,
   resolveIdentityType,
 } from '@pvium/p2id-core';
-import { PviumSdkConfig } from './client';
+import { PviumHttpClient, PviumSdkConfig } from './client';
+import { RequestOptions } from './types';
 import {
-  ExecutableFundingPlan,
-  FundingTransactionCall,
-  FundingTransactionPlan,
+  P2idApiResponse,
+  P2idSubscription,
+  P2idSubscriptionDetails,
+  P2idSubscriptionsQuery,
+  P2idPayment,
+  SubscribeP2idIdentityInput,
+  SubscribeP2idPaymentInput,
+} from './p2id-subscriptions';
+import {
+  BundleSendOptions,
+  EvmTransactionSender,
+  FundingTransactionBundle,
   HexString,
+  TransactionBundle,
+  TransactionBundleResult,
+  TransactionCall,
   ZERO_ADDRESS,
   ZERO_BYTES32,
   addr,
   approveCall,
+  makeFundingBundle,
+  normalizeSender,
   p2idEnvironmentForChain,
+  sendStep,
   serializeArgs,
   toBigInt,
-  toExecutableFundingPlan,
 } from './funding';
 
 /**
@@ -70,7 +93,7 @@ export const DEFAULT_P2ID_REFUND_WINDOW_SECONDS = 7 * 24 * 60 * 60;
  */
 export function buildP2idFundingTransaction(
   params: BuildP2idFundingTransactionParams,
-): FundingTransactionPlan {
+): FundingTransactionBundle {
   const environment =
     params.environment ??
     (params.chain ? p2idEnvironmentForChain(params.chain) : 'production');
@@ -126,7 +149,7 @@ export function buildP2idFundingTransaction(
     args = [idHash, token, amount, constraint, refundWindow, ref];
   }
 
-  const call: FundingTransactionCall = {
+  const call: TransactionCall = {
     chainId,
     to: factory,
     data: factoryInterface.encodeFunctionData(functionName, args) as HexString,
@@ -140,10 +163,290 @@ export function buildP2idFundingTransaction(
     args: serializeArgs(args),
   };
 
-  return {
-    approve: isNative ? undefined : approveCall(token, factory, amount, chainId),
+  return makeFundingBundle(
+    isNative ? undefined : approveCall(token, factory, amount, chainId),
     call,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// P2ID claim — sweep a funded identity's vault to the proof-bound wallet.
+// ---------------------------------------------------------------------------
+
+/** The P2ID vault's claim entrypoints (a subset; claims never carry value). */
+export const P2ID_VAULT_CLAIM_ABI = [
+  'function sweep(address verifier,address token,uint256 depositCountLimit) returns (uint256 amount,uint256 consumed)',
+  'function sweepUntracked(address token) returns (uint256 amount)',
+  'function refreshProofAndSweep(address verifier,bytes proof,address token,uint256 depositCountLimit) returns (uint256 amount,uint256 consumed)',
+  'function executeWithAttestation(bytes action,(uint256 nonce,uint256 deadline,bytes signature) attestation) returns (bytes)',
+] as const;
+
+/** The factory's `deploy` (idempotent): materialize the CREATE2 vault before its first claim. */
+export const P2ID_FACTORY_DEPLOY_ABI = [
+  'function deploy(bytes32 identityHash) returns (address vault)',
+] as const;
+
+const vaultClaimInterface = new Interface(P2ID_VAULT_CLAIM_ABI);
+const factoryDeployInterface = new Interface(P2ID_FACTORY_DEPLOY_ABI);
+
+/** Decode an attestation field that may be base64 (how the backend stores proofs) or 0x hex. */
+function decodeAttestationBytes(value: string): Uint8Array {
+  const trimmed = String(value || '').trim();
+  if (/^0x/i.test(trimmed)) return getBytes(trimmed);
+  const b64 = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+  if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(b64, 'base64'));
+  const binary = (globalThis as { atob?: (s: string) => string }).atob!(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+/** A resolved attestation (as returned by the proofs API): zk proof + public inputs. */
+export interface P2idAttestation {
+  proof: string;
+  publicInputs: string;
+  wallet?: string | null;
+  issuedAt?: number;
+  circuitVersion?: number;
+  vkHash?: string;
+}
+
+/**
+ * Encode the vault's `bytes proof` argument from a resolved attestation:
+ * `abi.encode(bytes zkProof, bytes32[] publicInputs)`. Matches the web/mobile `encodeVaultProof`.
+ */
+export function encodeVaultProof(attestation: {
+  proof: string;
+  publicInputs: string;
+}): HexString {
+  const zkProof = decodeAttestationBytes(attestation.proof);
+  const inputBytes = decodeAttestationBytes(attestation.publicInputs);
+  if (inputBytes.length % 32 !== 0) {
+    throw new Error(
+      `publicInputs length ${inputBytes.length} is not a multiple of 32`,
+    );
+  }
+  const fields: string[] = [];
+  for (let i = 0; i < inputBytes.length; i += 32) {
+    fields.push(hexlify(inputBytes.slice(i, i + 32)));
+  }
+  return AbiCoder.defaultAbiCoder().encode(
+    ['bytes', 'bytes32[]'],
+    [hexlify(zkProof), fields],
+  ) as HexString;
+}
+
+/** A proof for a claim: either the already-encoded vault `bytes proof`, or an attestation to encode. */
+export type P2idClaimProof = HexString | P2idAttestation;
+
+export interface BuildP2idClaimTransactionParams {
+  /** Identity to claim for (needed to derive the vault/`deploy`, unless `vaultAddress` is given). */
+  identityType?: string;
+  identityValue?: string;
+  /** The vault address, if already known (else derived from the identity). */
+  vaultAddress?: string;
+  /** The deposit's verifier. Required except for a pure `sweepUntracked`. */
+  verifier?: string;
+  /** ERC-20 token to claim, or `0x0`/omitted for the native coin. */
+  token?: string;
+  environment?: 'production' | 'sandbox';
+  chain?: string;
+  chainId?: number;
+  /** Override the derived factory address (for `deploy`). */
+  factoryAddress?: string;
+  /** Must be zero/absent — constrained claims are not yet supported. */
+  constraint?: HexString;
+  /** An identity proof → `refreshProofAndSweep`. Omit for a proof-less `sweep`. */
+  proof?: P2idClaimProof;
+  /** Claim bare-transfer (untracked) funds via `sweepUntracked` (proof-less). */
+  untrackedOnly?: boolean;
+  /** Alpha wrapper: wrap `refreshProofAndSweep` in `executeWithAttestation` (verifier in alpha). */
+  alphaAttestation?: {
+    nonce: number | string | bigint;
+    deadline: number | string | bigint;
+    signature: string;
   };
+  /** `depositCountLimit` for the sweep; 0 (default) = no limit. */
+  depositCountLimit?: number | bigint;
+}
+
+/** The unsigned transaction(s) to claim a P2ID deposit. Send `deploy` first only if the vault has no code. */
+export interface P2idClaimBundle extends TransactionBundle {
+  /**
+   * `factory.deploy(identityHash)` — materializes the vault. Idempotent on-chain. The SDK has no
+   * provider, so it cannot check whether the vault already exists: `send` does this first only when
+   * the vault has no code (when the signer exposes a provider), and you should do the same with the
+   * raw `transactions`. Absent when the identity hash is unknown (only `vaultAddress` was given).
+   */
+  deploy?: TransactionCall;
+  /** The sweep transaction to the vault (pays the proof-bound owner wallet; never carries value). */
+  claim: TransactionCall;
+  /** The vault being claimed. */
+  vaultAddress: string;
+}
+
+/** Broadcast a claim bundle: `deploy` (if present and the vault has no code) then `claim`. */
+async function sendClaimBundle(
+  bundle: P2idClaimBundle,
+  sender: EvmTransactionSender,
+  options: BundleSendOptions,
+): Promise<TransactionBundleResult> {
+  const { signerObject, sendTx } = normalizeSender(sender);
+  const hashes: string[] = [];
+
+  if (bundle.deploy && !options.skipDeploy) {
+    let needsDeploy = true;
+    // Best-effort: skip deploy when the vault already has code (needs a provider).
+    const provider = (signerObject as { provider?: { getCode?: (a: string) => Promise<string> } } | null)?.provider;
+    if (provider && typeof provider.getCode === 'function') {
+      try {
+        const code = await provider.getCode(bundle.vaultAddress);
+        needsDeploy = !code || code === '0x';
+      } catch {
+        needsDeploy = true;
+      }
+    }
+    if (needsDeploy) hashes.push(await sendStep(sendTx, bundle.deploy, options.confirmations));
+  }
+
+  hashes.push(await sendStep(sendTx, bundle.claim, options.confirmations));
+  return { hashes };
+}
+
+/** Assemble a claim bundle with its `send` bound. */
+function makeClaimBundle(
+  deploy: TransactionCall | undefined,
+  claim: TransactionCall,
+  vaultAddress: string,
+): P2idClaimBundle {
+  const transactions = deploy ? [deploy, claim] : [claim];
+  const bundle: P2idClaimBundle = {
+    deploy,
+    claim,
+    vaultAddress,
+    transactions,
+    send: (sender, options = {}) => sendClaimBundle(bundle, sender, options),
+  };
+  return bundle;
+}
+
+/**
+ * Build the unsigned transaction(s) to claim (sweep) a funded P2ID identity's vault to its
+ * proof-bound wallet. Mirrors the web/mobile claim flow:
+ * - with a `proof` → `refreshProofAndSweep(verifier, proof, token, 0)` (or wrapped in
+ *   `executeWithAttestation` when `alphaAttestation` is given, for alpha verifiers);
+ * - `untrackedOnly` → `sweepUntracked(token)` (proof-less, for bare transfers);
+ * - otherwise → `sweep(verifier, token, 0)` (proof-less; requires a vault owner already registered).
+ *
+ * The SDK has no provider: it returns the transaction(s) to sign, and cannot check whether the
+ * vault is deployed — send `deploy` first only when the vault has no code. Claiming is permissionless
+ * at the contract (anyone may submit; funds go to the proof-bound owner). Constrained claims (non-zero
+ * `constraint`) are not yet supported.
+ */
+export function buildP2idClaimTransaction(
+  params: BuildP2idClaimTransactionParams,
+): P2idClaimBundle {
+  const environment =
+    params.environment ??
+    (params.chain ? p2idEnvironmentForChain(params.chain) : 'production');
+
+  if (params.constraint && params.constraint !== ZERO_BYTES32) {
+    throw new Error('Constrained P2ID claims are not yet supported');
+  }
+
+  const hasIdentity = Boolean(params.identityType && params.identityValue);
+  const identityValue = String(params.identityValue ?? '').replace(/^@/, '');
+  const idHash = hasIdentity
+    ? (p2idIdentityHash(
+        resolveIdentityType(params.identityType as never),
+        identityValue,
+      ) as HexString)
+    : undefined;
+
+  let vaultAddress: string;
+  if (params.vaultAddress) {
+    vaultAddress = addr(params.vaultAddress, 'vaultAddress');
+  } else if (hasIdentity) {
+    vaultAddress = p2idAddress({
+      identityType: params.identityType as never,
+      identityValue,
+      environment,
+    });
+  } else {
+    throw new Error('Provide either vaultAddress or identityType + identityValue');
+  }
+
+  const token = params.token ? addr(params.token, 'token') : ZERO_ADDRESS;
+  const depositCountLimit = toBigInt(params.depositCountLimit ?? 0, 'depositCountLimit');
+  const chainId = params.chainId;
+
+  const asCall = (functionName: string, args: unknown[]): TransactionCall => ({
+    chainId,
+    to: vaultAddress,
+    data: vaultClaimInterface.encodeFunctionData(functionName, args) as HexString,
+    value: '0',
+    functionName,
+    abi: [P2ID_VAULT_CLAIM_ABI.find((f) => f.includes(`function ${functionName}(`))!],
+    args: serializeArgs(args),
+  });
+
+  let claim: TransactionCall;
+  if (params.proof !== undefined) {
+    const verifier = addr(params.verifier ?? '', 'verifier');
+    const proofBytes =
+      typeof params.proof === 'string'
+        ? params.proof
+        : encodeVaultProof(params.proof);
+    if (params.alphaAttestation) {
+      const action = vaultClaimInterface.encodeFunctionData('refreshProofAndSweep', [
+        verifier,
+        proofBytes,
+        token,
+        depositCountLimit,
+      ]) as HexString;
+      claim = asCall('executeWithAttestation', [
+        action,
+        {
+          nonce: toBigInt(params.alphaAttestation.nonce, 'alphaAttestation.nonce'),
+          deadline: toBigInt(params.alphaAttestation.deadline, 'alphaAttestation.deadline'),
+          signature: params.alphaAttestation.signature,
+        },
+      ]);
+    } else {
+      claim = asCall('refreshProofAndSweep', [verifier, proofBytes, token, depositCountLimit]);
+    }
+  } else if (params.untrackedOnly) {
+    claim = asCall('sweepUntracked', [token]);
+  } else {
+    const verifier = addr(params.verifier ?? '', 'verifier');
+    claim = asCall('sweep', [verifier, token, depositCountLimit]);
+  }
+
+  let deploy: TransactionCall | undefined;
+  if (idHash) {
+    const factory = params.factoryAddress
+      ? addr(params.factoryAddress, 'factoryAddress')
+      : getAddress(
+          (() => {
+            const f = p2idScheme().factories[environment];
+            if (!f) throw new Error(`No P2ID factory configured for environment "${environment}"`);
+            return f;
+          })(),
+        );
+    deploy = {
+      chainId,
+      to: factory,
+      data: factoryDeployInterface.encodeFunctionData('deploy', [
+        zeroPadValue(idHash, 32),
+      ]) as HexString,
+      value: '0',
+      functionName: 'deploy',
+      abi: [...P2ID_FACTORY_DEPLOY_ABI],
+      args: serializeArgs([zeroPadValue(idHash, 32)]),
+    };
+  }
+
+  return makeClaimBundle(deploy, claim, vaultAddress);
 }
 
 /** Map the SDK environment to a P2ID environment (test/sandbox derive against the sandbox factory). */
@@ -155,14 +458,98 @@ function p2idEnvironmentForSdk(
 
 /**
  * P2ID helpers. The protocol itself (address derivation, hashing) lives in `@pvium/p2id-core`;
- * this service adds the transaction building that depends on SDK configuration (the default
- * environment). It never touches the network or broadcasts — it returns the transaction(s) to sign.
+ * this service builds funding transactions and manages webhook subscriptions through the API.
+ * Funding plans are signed and broadcast by the caller.
  */
 export class PviumP2idService {
   private readonly defaultEnvironment: 'production' | 'sandbox';
+  private readonly http: PviumHttpClient;
 
   constructor(config: PviumSdkConfig) {
     this.defaultEnvironment = p2idEnvironmentForSdk(config.environment);
+    this.http = new PviumHttpClient(config);
+  }
+
+  /** Track all deposits in a funding transaction, or one depositId. */
+  async subscribePayment(
+    input: SubscribeP2idPaymentInput,
+    options?: RequestOptions,
+  ): Promise<
+    P2idApiResponse<P2idSubscriptionDetails & { payments: P2idPayment[] }>
+  > {
+    const response = await this.http.request({
+      method: 'POST',
+      path: '/v1/p2id/subscriptions/payments',
+      body: input,
+      options,
+    });
+    return this.http.parseResponseBody(response);
+  }
+
+  /** Track future indexed activity for an identity, regardless of funder. */
+  async subscribeIdentity(
+    input: SubscribeP2idIdentityInput,
+    options?: RequestOptions,
+  ): Promise<P2idApiResponse<P2idSubscription>> {
+    const response = await this.http.request({
+      method: 'POST',
+      path: '/v1/p2id/subscriptions/identities',
+      body: input,
+      options,
+    });
+    return this.http.parseResponseBody(response);
+  }
+
+  async getSubscriptions(
+    query: P2idSubscriptionsQuery = {},
+    options?: RequestOptions,
+  ): Promise<P2idApiResponse<P2idSubscription[]>> {
+    const response = await this.http.request({
+      method: 'GET',
+      path: '/v1/p2id/subscriptions',
+      query: { ...query },
+      options,
+    });
+    return this.http.parseResponseBody(response);
+  }
+
+  async getSubscription(
+    id: string,
+    options?: RequestOptions,
+  ): Promise<P2idApiResponse<P2idSubscriptionDetails>> {
+    const response = await this.http.request({
+      method: 'GET',
+      path: `/v1/p2id/subscriptions/${encodeURIComponent(id)}`,
+      options,
+    });
+    return this.http.parseResponseBody(response);
+  }
+
+  async cancelSubscription(
+    id: string,
+    options?: RequestOptions,
+  ): Promise<P2idApiResponse<P2idSubscription>> {
+    const response = await this.http.request({
+      method: 'DELETE',
+      path: `/v1/p2id/subscriptions/${encodeURIComponent(id)}`,
+      options,
+    });
+    return this.http.parseResponseBody(response);
+  }
+
+  /** Page through the payments referenced by a p2id.identity.swept event. */
+  async getClaimPayments(
+    claimId: string,
+    query: Pick<P2idSubscriptionsQuery, 'page' | 'perPage'> = {},
+    options?: RequestOptions,
+  ): Promise<P2idApiResponse<P2idPayment[]>> {
+    const response = await this.http.request({
+      method: 'GET',
+      path: `/v1/p2id/claims/${encodeURIComponent(claimId)}/payments`,
+      query: { ...query },
+      options,
+    });
+    return this.http.parseResponseBody(response);
   }
 
   /**
@@ -197,12 +584,162 @@ export class PviumP2idService {
     params: Omit<BuildP2idFundingTransactionParams, 'environment'> & {
       environment?: 'production' | 'sandbox';
     },
-  ): ExecutableFundingPlan {
+  ): FundingTransactionBundle {
     const environment =
       params.environment ??
       (params.chain ? undefined : this.defaultEnvironment);
-    return toExecutableFundingPlan(
-      buildP2idFundingTransaction({ ...params, environment }),
+    return buildP2idFundingTransaction({ ...params, environment });
+  }
+
+  /**
+   * Resolve the identity's zk attestation from the proofs API (`GET /proofs/resolve`). Returns the
+   * bound `wallet` and the `attestation` (zk `proof` + `publicInputs`, base64 or hex), or a null
+   * attestation when none has been generated yet. Pass `vkHash` to match the deposit's verifier
+   * circuit and `wallet` to scope to a wallet the claimant holds.
+   */
+  async resolveProof(
+    params: {
+      identityType: string;
+      identityValue: string;
+      vkHash?: string;
+      wallet?: string;
+    },
+    options?: RequestOptions,
+  ): Promise<{ wallet: string | null; attestation: P2idAttestation | null }> {
+    const response = await this.http.request({
+      method: 'GET',
+      path: '/v1/proofs/resolve',
+      query: {
+        identityType: params.identityType,
+        identityValue: params.identityValue,
+        include: 'attestation',
+        vkHash: params.vkHash,
+        wallet: params.wallet,
+      },
+      options,
+    });
+    const body = await this.http.parseResponseBody<{
+      data?: { wallet: string | null; attestation: P2idAttestation | null };
+    }>(response);
+    return (
+      body?.data ?? { wallet: null, attestation: null }
     );
+  }
+
+  /**
+   * Build the unsigned transaction(s) to claim (sweep) a funded P2ID identity's vault — see
+   * `buildP2idClaimTransaction`. When no `proof` is supplied (and it isn't a proof-less
+   * `untrackedOnly`/`sweep` claim), the proof is resolved from the proofs API for the identity; pass
+   * `vkHash`/`wallet` to target the right circuit and bound wallet. Returns a `{ deploy?, claim }`
+   * plan the caller signs — send `deploy` first only if the vault has no code.
+   */
+  async claim(
+    params: Omit<BuildP2idClaimTransactionParams, 'environment' | 'proof'> & {
+      environment?: 'production' | 'sandbox';
+      proof?: P2idClaimProof;
+      /** vkHash to match the verifier circuit when resolving the proof. */
+      vkHash?: string;
+      /** Resolve the proof scoped to this wallet (the one the claimant holds). */
+      wallet?: string;
+      /**
+       * The circuit is still in alpha on the factory: wrap the claim in `executeWithAttestation`
+       * with an alpha attestation fetched from the backend. Requires `caller` (the submitter).
+       */
+      alpha?: boolean;
+      /** The address that will submit the claim tx (needed to request an alpha attestation). */
+      caller?: string;
+    },
+    options?: RequestOptions,
+  ): Promise<P2idClaimBundle> {
+    const environment =
+      params.environment ??
+      (params.chain ? p2idEnvironmentForChain(params.chain) : this.defaultEnvironment);
+
+    let proof = params.proof;
+    const needsProof = proof === undefined && !params.untrackedOnly && Boolean(params.verifier);
+    if (needsProof) {
+      if (!params.identityType || !params.identityValue) {
+        throw new Error(
+          'A proof is required for this claim: pass `proof`, or `identityType` + `identityValue` to resolve one',
+        );
+      }
+      const { attestation } = await this.resolveProof(
+        {
+          identityType: params.identityType,
+          identityValue: params.identityValue,
+          vkHash: params.vkHash,
+          wallet: params.wallet,
+        },
+        options,
+      );
+      if (!attestation?.proof || !attestation?.publicInputs) {
+        throw new Error(
+          'No proof is available yet for this identity — it may still be generating; retry shortly',
+        );
+      }
+      proof = attestation;
+    }
+
+    // Alpha circuits require the claim to be wrapped in `executeWithAttestation` with a backend
+    // attestation over the exact `refreshProofAndSweep` calldata, bound to the submitting `caller`.
+    let alphaAttestation = params.alphaAttestation;
+    if (params.alpha && !alphaAttestation) {
+      if (!params.caller) {
+        throw new Error('An alpha claim needs `caller` (the address that will submit the tx)');
+      }
+      const base = buildP2idClaimTransaction({
+        ...params,
+        environment,
+        proof,
+        alphaAttestation: undefined,
+      });
+      if (!base.deploy) {
+        throw new Error('An alpha claim needs the identity (to resolve the factory for the attestation)');
+      }
+      alphaAttestation = await this.requestAlphaAttestation(
+        {
+          chain: params.chain ?? '',
+          factory: base.deploy.to,
+          vault: base.vaultAddress,
+          caller: params.caller,
+          action: base.claim.data,
+        },
+        options,
+      );
+    }
+
+    return buildP2idClaimTransaction({ ...params, environment, proof, alphaAttestation });
+  }
+
+  /**
+   * Request an alpha authorization from the backend for a claim whose circuit is still in alpha:
+   * `POST /proofs/alpha-attestation` over the exact `refreshProofAndSweep` calldata (`action`),
+   * bound to the vault and the submitting `caller`. Returns `{ nonce, deadline, signature }` to wrap
+   * in `executeWithAttestation`.
+   */
+  async requestAlphaAttestation(
+    params: {
+      chain: string;
+      factory: string;
+      vault: string;
+      caller: string;
+      action: string;
+    },
+    options?: RequestOptions,
+  ): Promise<{ nonce: string; deadline: number; signature: string }> {
+    const response = await this.http.request({
+      method: 'POST',
+      path: '/v1/proofs/alpha-attestation',
+      body: params,
+      options,
+    });
+    const body = await this.http.parseResponseBody<{
+      data?: { nonce: string; deadline: number; signature: string };
+    }>(response);
+    const att = body?.data;
+    if (!att?.signature) {
+      throw new Error('alpha attestation request returned no signature');
+    }
+    return att;
   }
 }

@@ -78,7 +78,9 @@ const plan = pvium.p2id.fundIdentity({
   refundWindowSeconds: 7 * 24 * 60 * 60, // reclaimable after 7 days if unclaimed
 });
 
-const { approveHash, hash } = await plan.send(wallet);
+const { hashes } = await plan.send(wallet);
+// `plan` is a TransactionBundle: plan.transactions is the ordered unsigned txs (feed them to a
+// Safe), and plan.send(signer) broadcasts them, returning { hashes } in order.
 // With an ethers signer, send() reads the current allowance and skips `approve` when it is
 // already sufficient. Pass { skipApprove: true } to force-skip, or { confirmations } to wait longer.
 // The factory emits `Funded`; the recipient claims later by proving the identity.
@@ -96,6 +98,43 @@ await plan.send(async (tx) => {
 
 No API key or payout finalization is needed for this direct P2ID deposit.
 The amount is in base units: `5_000_000n` is 5 USDC for a token with 6 decimals.
+
+### Claim a P2ID identity
+
+The flip side of funding: sweep a funded identity's vault to the wallet its proof is bound to.
+`sdk.p2id.claim(...)` resolves the identity's zk proof from the backend and returns a
+`TransactionBundle` (`deploy?`, `claim`) with the same `.send()` as funding. Claiming is
+permissionless — anyone can submit the tx; the funds go to the proof-bound wallet regardless of who
+sends it (so a relayer or the payer can pay gas on the recipient's behalf).
+
+```ts
+const bundle = await pvium.p2id.claim({
+  identityType: 'email',
+  identityValue: 'alice@example.com',
+  verifier: verifierAddress, // the deposit's verifier (its on-chain defaultVerifier)
+  token: usdcAddress,        // omit for the native coin
+  chain: 'base-testnet',
+  // vkHash,                 // match the verifier's circuit when resolving the proof
+  // alpha: true, caller,    // if the circuit is still in alpha (see below)
+});
+
+const { hashes } = await bundle.send(claimerWallet);
+// send() deploys the vault first only if it has no code yet (checked via the signer's provider),
+// then sweeps. Funds move to the wallet the proof is bound to.
+```
+
+Details:
+- **Proof.** If you don't pass `proof`, the SDK fetches it from the proofs API for the identity
+  (`resolveProof`). Pass `vkHash` to match the deposit's verifier circuit and `wallet` to scope to a
+  wallet the claimant holds. If no proof exists yet it throws — generate/await it, then retry. You can
+  also pass a `proof` (an attestation, or the already-encoded vault `bytes`) yourself.
+- **Deploy.** The vault must exist before its first claim. The bundle includes a `deploy` step;
+  `send()` runs it only when `getCode(vault)` is empty. Doing it manually, send `bundle.deploy` first
+  if the vault has no code, then `bundle.claim`.
+- **Alpha circuits.** While a circuit is in alpha on the factory, a plain claim reverts with
+  `AlphaAuthorizationRequired()`. Pass `alpha: true` and `caller` (the address that will submit the
+  tx); the SDK fetches a backend alpha attestation and wraps the claim in `executeWithAttestation`.
+- **Constrained deposits** (non-zero `constraint`) are not yet supported and are rejected.
 
 ## Payment workflows
 
@@ -200,7 +239,7 @@ const finalized = await payoutIntent.finalize(
 );
 
 console.log(finalized.fundingUrl); // hosted payer page
-console.log(finalized.fundingTransaction); // unsigned { approve?, call } to sign yourself
+console.log(finalized.fundingTransaction); // a TransactionBundle — await finalized.fundingTransaction.send(wallet)
 ```
 
 ### Milestone Payouts
@@ -244,7 +283,7 @@ const finalizedCommitment = await commitment.finalize(
   process.env.PVIUM_SIGNER_PRIVATE_KEY!,
 );
 
-console.log(finalizedCommitment.fundingUrl); // or finalizedCommitment.fundingTransaction to sign yourself
+console.log(finalizedCommitment.fundingUrl); // or finalizedCommitment.fundingTransaction?.send(wallet)
 ```
 
 ### Dynamic Pool Payouts
@@ -319,36 +358,115 @@ two ways to fund the same batch:
 
 - **`fundingUrl`** — a hosted payer-facing page. Open it; the payer funds with their
   own wallet. No chain plumbing on your side.
-- **`fundingTransaction`** — the same funding, as an **unsigned transaction** (`{ approve?, call }`)
-  you sign and broadcast yourself. The automatable path. Present on EVM chains when the
-  funding contracts resolve for the chain; otherwise `undefined` (fall back to the URL).
+- **`fundingTransaction`** — the same funding, as a **`TransactionBundle`** you sign and broadcast
+  yourself. The automatable path. Present on EVM chains when the funding contracts resolve for the
+  chain; otherwise `undefined` (fall back to the URL).
 
-Use an ethers wallet connected to the payout's chain for the transaction example.
+A `TransactionBundle` has `transactions` (the ordered unsigned txs — feed them straight into a
+Safe/multisig) and `send(signer, options?)` which broadcasts them and returns `{ hashes }`. Use an
+ethers wallet connected to the payout's chain:
 
 ```ts
 // After finalizing a payout, as shown in the Scheduled Payouts example above.
-// finalized.fundingUrl          → string (manual)
-// finalized.fundingTransaction  → { approve?, call } | undefined (automatable)
+console.log(finalized.fundingUrl); // string (manual)
 
-console.log(finalized.fundingUrl); // manual
+const bundle = finalized.fundingTransaction; // TransactionBundle | undefined (automatable)
+if (bundle) {
+  // (a) let the SDK broadcast it with your signer (approve first if needed, then the funding call):
+  const { hashes } = await bundle.send(wallet, { confirmations: 1 });
 
-const tx = finalized.fundingTransaction; // automatable (EVM chains, when contracts resolve)
-if (tx) {
-  if (tx.approve) {
-    const approval = await wallet.sendTransaction({
-      to: tx.approve.to,
-      data: tx.approve.data,
-    });
-    await approval.wait();
-  }
-  const funding = await wallet.sendTransaction({
-    to: tx.call.to,
-    data: tx.call.data,
-    value: BigInt(tx.call.value),
-  });
-  await funding.wait();
+  // (b) or send the raw transactions yourself / hand them to a Safe:
+  // for (const tx of bundle.transactions) await wallet.sendTransaction({ to: tx.to, data: tx.data, value: BigInt(tx.value) });
 }
 ```
+
+## Claiming a batch payout
+
+A payee claims their leaf from a funded batch — `claimMerkleBatchPayment` (Scheduled) or
+`claimEscrowPayment` (Pool/Escrow), both through the UniversalDexRouter. `payout.claim(...)` returns
+a `TransactionBundle` with `.send()`, like funding. Claiming is **permissionless** — anyone can
+submit the tx; the funds go to the leaf `receiver` regardless of who sends it (so a relayer can pay
+gas for the payee), and it carries no value.
+
+### From a claims row (payee self-serve)
+
+A signed-in payee doesn't assemble any of this by hand. `listClaims()` returns their claimable rows
+with everything a claim needs (batch id, leaf, merkle proof, and for escrow the nested `scheduledBatch`
+with the root signature + signer authorization); `claimFromRow(row)` maps a row straight to a bundle:
+
+```ts
+const { data: rows } = await pvium.payout.listClaims({ claimStatus: 'unclaimed' });
+
+const bundle = await pvium.payout.claimFromRow(rows[0]);
+// Many payments in one row? Pass the one to claim:
+//   await pvium.payout.claimFromRow(row, { receiver: payeeAddress });
+
+const { hashes } = await bundle.send(payeeWallet);
+```
+
+`claimFromRow` picks Scheduled vs Escrow from the row, converts the decimal leaf amount to base units
+exactly as the backend hashed it, and resolves the router/contract from the chain. Use the pure
+`payoutClaimParamsFromRow(row, receiver?)` if you want the `claim(...)` params without sending.
+
+### Build the inputs yourself
+
+The inputs are per-payee data from the backend claims row (`sdk.payout.listClaims()`), or — for a
+Scheduled batch you just finalized — straight from the finalize result, which exposes
+`finalized.proofs` (and, for an escrow-funded batch, `finalized.escrowClaim`, below):
+
+```ts
+const finalized = await payout.finalize(signerKey);
+const { receiver, proof } = finalized.proofs!.find((p) => p.receiver === payeeAddress)!;
+
+// on-chain batch id = keccak256(abi.encodePacked(signer, batchHash))
+const batchId = keccak256(solidityPacked(['address', 'bytes32'], [signerAddress, finalized.batchHash!]));
+
+const bundle = await pvium.payout.claim({
+  type: 'Scheduled',
+  chain: 'base-testnet',
+  batchId,
+  receiver,
+  amount: parseUnits('1', decimals), // base units, must match the leaf
+  claimDate,                          // the leaf's claim date (unix)
+  memo: '',
+  merkleProof: proof,
+  // merkleBatchPayout resolves from settings when omitted
+});
+
+const { hashes } = await bundle.send(payeeWallet);
+```
+
+Details:
+- **Timing.** The contract allows a claim only at/after `claimDate`, and before `claimDate + gracePeriod`
+  when a grace period is set. The SDK does not enforce timing — check it yourself.
+- **One token per claim.** `amount`, `claimDate`, and `memo` must exactly match what the backend hashed
+  into the leaf (the contract recomputes the leaf and checks it against `merkleProof`).
+- **Escrow/Pool.** Pass `type: 'Escrow'`, `escrowBatchPayout`, plus the escrow-only fields —
+  `scheduledBatchHash`, `merkleRoot`, `rootSignature` (the funding root signature; a
+  `timestamp:signer:signature` string is accepted and the signature part extracted), and
+  `signerAuthorization` (the batch's payout signing-key authorization, `{signingKey, transactionMax,
+  totalMax, expiration, timestamp, signature}`). These come from the claims row's `scheduledBatch`
+  (`rootSignature` from its `fundingSignature`, `signerAuthorization` from its `payoutAuth`); omit
+  `signerAuthorization` to pass the zero authorization.
+- **Escrow claim-on-behalf from finalize.** When you finalize a Scheduled batch that is funded through
+  a linked pool, the SDK already signs the escrow root signature, so `finalized.escrowClaim` carries
+  `{ escrowBatchHash, escrowBatchId, scheduledBatchHash, merkleRoot, rootSignature }`. Spread it into
+  `claim({ type: 'Escrow', ... })` with a receiver's `proofs` entry — no claims-row round-trip:
+
+  ```ts
+  const ec = finalized.escrowClaim!;
+  const { proof } = finalized.proofs!.find((p) => p.receiver === payeeAddress)!;
+  const bundle = await pvium.payout.claim({
+    type: 'Escrow', chain: 'base-testnet',
+    escrowBatchPayout,                 // the pool contract
+    batchId: ec.escrowBatchId,
+    scheduledBatchHash: ec.scheduledBatchHash,
+    merkleRoot: ec.merkleRoot,
+    rootSignature: ec.rootSignature,
+    receiver: payeeAddress, amount, claimDate, memo: '', merkleProof: proof,
+    // signerAuthorization only if the pool delegates to a hot payout key
+  });
+  ```
 
 ## Managing payout intents
 
@@ -1172,6 +1290,196 @@ time a given payment row transitions from unclaimed to claimed.
   },
 }
 ```
+
+### P2ID subscriptions
+
+Use an API key with `write:batch_payment` for creation/cancellation and
+`read:batch_payment` for reads, or pass `{ accessToken }` as the last argument.
+Subscriptions belong to the authenticated app and use its configured webhook URL;
+you do not supply a callback URL per subscription.
+
+```ts
+const payment = await sdk.p2id.subscribePayment({
+  chain: 'base',
+  transactionHash: fundingTransactionHash,
+  // depositId: '42', // optional: restrict a multi-deposit transaction to one deposit
+  metadata: { orderId: 'order-123' },
+});
+console.log(payment.data.subscription, payment.data.payments);
+
+const identity = await sdk.p2id.subscribeIdentity({
+  identityType: 'email',
+  identityValue: 'alice@example.com',
+  metadata: { customerId: 'customer-123' },
+});
+console.log(identity.data.id);
+
+const page = await sdk.p2id.getSubscriptions({
+  kind: 'identity', status: 'active', page: 1, perPage: 20,
+});
+console.log(page.data, page.meta.pagination);
+const detail = await sdk.p2id.getSubscription(identity.data.id);
+console.log(detail.data.subscription); // .payments is present for payment subscriptions
+await sdk.p2id.cancelSubscription(identity.data.id);
+```
+
+All methods return `{ meta, data }`. `subscribePayment` returns
+`data: { subscription, payments }`; `subscribeIdentity` and `cancelSubscription`
+return `data: subscription`; `getSubscription` returns
+`data: { subscription, payments? }`; lists return `data: subscription[]` with
+pagination in `meta.pagination`. Subscription records contain `id`, `app`, `user`,
+`kind`, `status`, `metadata`, timestamps (`createdAt`, `updatedAt`, `deletedAt`),
+payment selectors (`chain`, `transactionHash`, `depositId`, `matchedAt`, `expiresAt`),
+and identity selectors (`identityType`, `identityValue`, `identityHash`,
+`vaultAddresses`). Inapplicable selectors are null.
+
+Payment subscriptions track a funding transaction on one chain; omitting `depositId`
+tracks all matching deposits. They may be created before indexing: status stays
+`pending` until matched, and expires if never matched (24 hours by default).
+They become `completed` when their matched payments are all claimed or refunded.
+Identity subscriptions remain `active` until canceled and monitor indexed vault
+activity from all funders. They currently have no funder filter or identity-owner
+consent requirement. Both creation endpoints may return an existing subscription;
+this is not a historical-event replay mechanism. Status values are `pending`,
+`active`, `completed`, `expired`, and `canceled`.
+
+Creation consumes one monitoring unit per successful request, including requests
+returning an existing subscription. Successful P2ID webhook delivery costs $0.005
+per distinct event per app by default, in addition to creation; account-specific
+pricing can override this. Failed delivery attempts and duplicate delivery of the
+same event add no charge.
+
+### P2ID events and payloads
+
+These are the decoded JWT `data` objects, not the outer HTTP body. The transport
+remains `{ event, token }`; verify the token using the helpers above. The exported
+`P2idWebhookEventMap` maps each event name to its typed payload.
+
+| Event | Subscribers | Decoded `data` fields beyond the common fields |
+| --- | --- | --- |
+| `p2id.payment.funded` | Payment and identity | `payment` |
+| `p2id.payment.refunded` | Payment and identity | `payment` (`status: 'canceled'`) |
+| `p2id.payment.claimed` | Payment only | `payment`, `claim` |
+| `p2id.identity.swept` | Identity only | Sweep summary described below |
+
+Every P2ID event includes:
+
+```ts
+{
+  appId: string;
+  eventId: string;
+  subscriptions: Array<{
+    id: string;
+    kind: 'payment' | 'identity';
+    metadata: Record<string, unknown> | null;
+  }>;
+}
+```
+
+Matching subscriptions are grouped into one delivery per app for each event.
+Deduplicate using `(appId, eventId)`. Payment event IDs are
+`<event-name>:<paymentId>`; sweep event IDs are
+`p2id.identity.swept:<claimId>`. Automatic retries and manual replays can repeat an
+event. Identity subscribers receive one sweep summary rather than one
+`p2id.payment.claimed` event for each deposit.
+
+#### Shared `payment` object
+
+`P2idPayment` is the backend's public projection; webhook payments and
+`getClaimPayments()` results share this shape:
+
+| Field | Type / meaning |
+| --- | --- |
+| `paymentId` | number; database payment ID |
+| `chain`, `transactionHash`, `logIndex` | string, string, number; funding transaction location |
+| `vaultAddress` | string; recipient vault |
+| `identity` | `{ type: string \| null, value: string \| null, hash: string \| null }` |
+| `token` | string or null; native funding may use the zero address or null depending on ingestion |
+| `amount` | string; integer base units, use bigint rather than floating-point parsing |
+| `usdValue` | string or null |
+| `funder` | address string or null |
+| `fundingType` | `'deposit'` (tracked `fund()`) or `'transfer'` (plain transfer) |
+| `depositId` | string or null; vault deposit ID |
+| `ref`, `constraint` | bytes32 hex strings or null; zero bytes32 is retained when emitted; null for plain transfers |
+| `verifier` | address string or null |
+| `status` | `'funded'`, `'claimed'`, or `'canceled'` |
+| `fundedAt`, `claimedAt`, `canceledAt` | ISO date strings or null |
+| `claimTransactionHash`, `cancelTransactionHash` | string or null |
+| `claimId` | string or null; `chain:claimTransactionHash:claimLogIndex` |
+
+`ref` is persisted and exposed for newly indexed tracked deposits; older records
+may return null. It is an application reference, distinct from the vault's claim
+bucket `constraint`. Neither `refundWindow` nor raw `fundingEvent` is included in
+this public payment object.
+
+For example, process a funded or refunded payment:
+
+```ts
+import { resolvePviumWebhookPayload, type P2idPaymentWebhookData } from '@pvium/sdk';
+
+const webhook = resolvePviumWebhookPayload<P2idPaymentWebhookData>(
+  body, process.env.PVIUM_WEBHOOK_SECRET as string,
+);
+if (webhook.event === 'p2id.payment.funded' || webhook.event === 'p2id.payment.refunded') {
+  const { appId, eventId, payment, subscriptions } = webhook.data;
+  // Persist (appId, eventId) to deduplicate before applying side effects.
+  console.log(payment.paymentId, payment.status, payment.ref, subscriptions);
+}
+```
+
+#### `p2id.payment.claimed`
+
+Alongside the shared fields and `payment`, `claim` is:
+
+```ts
+{
+  claimId: string;         // chain:transactionHash:logIndex
+  chain: string;
+  transactionHash: string; // claim transaction, not the funding transaction
+  logIndex: number;        // sweep log index
+  claimedAt: string | null;
+  to: string | null;       // sweep recipient
+}
+```
+
+#### `p2id.identity.swept`
+
+The claim fields above are at the top level of `data` (there is no nested
+`claim` or singular `payment`). Additional fields are:
+
+```ts
+{
+  vaultAddress: string;
+  identity: { type: string | null; value: string | null; hash: string | null };
+  bucket: {
+    kind: 'default' | 'constrained' | null;
+    verifier: string | null;
+    constraint: string | null;
+  };
+  token: string | null;
+  amount: string | null;          // base units from the sweep event
+  fee: string | null;             // base units
+  depositsConsumed: number | null;
+  paymentCount: number;           // number of indexed payment records in this sweep
+  payments: P2idPayment[];        // first 50, ordered by paymentId
+  paymentsTruncated: boolean;
+  paymentsUrl: string;            // /v1/p2id/claims/<claimId>/payments
+}
+```
+
+`paymentCount` and `depositsConsumed` describe different things: indexed payment
+records versus the on-chain deposit count. When `paymentsTruncated` is true, page
+through the full indexed list using the authenticated app:
+
+```ts
+const result = await sdk.p2id.getClaimPayments(sweep.claimId, {
+  page: 1, perPage: 50,
+});
+console.log(result.data, result.meta.pagination);
+```
+
+The backend requires the app to be subscribed to the identity or one of the
+payments in the sweep. Nullable summary fields represent unavailable event data.
 
 ### Idempotency and retries
 

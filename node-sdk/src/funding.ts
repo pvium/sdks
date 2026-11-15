@@ -37,8 +37,8 @@ export const ERC20_APPROVE_ABI = [
 const routerInterface = new Interface(UNIVERSAL_DEX_ROUTER_FUNDING_ABI);
 const erc20Interface = new Interface(ERC20_APPROVE_ABI);
 
-/** An unsigned transaction the funder signs and broadcasts with their own wallet/provider. */
-export interface FundingTransactionCall {
+/** A single unsigned transaction the caller signs and broadcasts with their own wallet/provider. */
+export interface TransactionCall {
   /** EVM chain id, when known. */
   chainId?: number;
   /** Contract to call. */
@@ -53,17 +53,6 @@ export interface FundingTransactionCall {
   abi: readonly string[];
   /** Decoded arguments, in ABI order (bigints are returned as strings). */
   args: unknown[];
-}
-
-/**
- * The transactions a funder sends to fund a payout or a P2ID identity. ERC-20 funding needs the
- * `approve` first (the SDK has no provider, so it cannot read the current allowance — send it only
- * if the existing allowance is below `amount`); native funding omits `approve` and carries the
- * amount as `call.value`.
- */
-export interface FundingTransactionPlan {
-  approve?: FundingTransactionCall;
-  call: FundingTransactionCall;
 }
 
 export type PayoutFundingType = 'Instant' | 'Scheduled' | 'Escrow' | 'Pool';
@@ -176,7 +165,7 @@ function routerCall(
   to: string,
   value: bigint,
   chainId?: number,
-): FundingTransactionCall {
+): TransactionCall {
   return {
     chainId,
     to,
@@ -198,7 +187,7 @@ export function approveCall(
   spender: string,
   amount: bigint,
   chainId?: number,
-): FundingTransactionCall {
+): TransactionCall {
   return {
     chainId,
     to: token,
@@ -225,7 +214,7 @@ export function approveCall(
  */
 export function buildPayoutFundingTransaction(
   params: BuildPayoutFundingTransactionParams,
-): FundingTransactionPlan {
+): FundingTransactionBundle {
   const router = addr(params.routerAddress, 'routerAddress');
   const fundingToken = addr(params.fundingToken, 'fundingToken');
   const fundingAmount = toBigInt(params.fundingAmount, 'fundingAmount');
@@ -292,10 +281,10 @@ export function buildPayoutFundingTransaction(
       isNative ? amountIn : 0n,
       chainId,
     );
-    return {
-      approve: isNative ? undefined : approveCall(tokenIn, router, amountIn, chainId),
+    return makeFundingBundle(
+      isNative ? undefined : approveCall(tokenIn, router, amountIn, chainId),
       call,
-    };
+    );
   }
 
   // Scheduled / Pool / Escrow all forward through the router into a payout contract.
@@ -349,7 +338,7 @@ export function buildPayoutFundingTransaction(
       value,
       chainId,
     );
-    return { approve, call };
+    return makeFundingBundle(approve, call);
   }
 
   if (type === 'Escrow' || type === 'Pool') {
@@ -375,7 +364,7 @@ export function buildPayoutFundingTransaction(
         value,
         chainId,
       );
-      return { approve, call };
+      return makeFundingBundle(approve, call);
     }
 
     if (!params.externalBatchId) throw new Error('externalBatchId is required');
@@ -404,16 +393,17 @@ export function buildPayoutFundingTransaction(
       value,
       chainId,
     );
-    return { approve, call };
+    return makeFundingBundle(approve, call);
   }
 
   throw new Error(`Unsupported payout type for funding transaction: ${type}`);
 }
 
 // ---------------------------------------------------------------------------
-// Executor — opt-in convenience that broadcasts a funding plan with a signer.
-// The builders above stay the pure source of truth; this layer needs the
-// caller's own provider/signer (the SDK never holds one).
+// Transaction bundles — an ordered set of unsigned transactions with a bound
+// `send`. The builders stay the pure source of truth; `send` needs the caller's
+// own provider/signer (the SDK never holds one), and so does Safe/multisig use,
+// which feeds `bundle.transactions` straight in.
 // ---------------------------------------------------------------------------
 
 /** A raw transaction request, as both ethers and viem accept it. */
@@ -431,13 +421,13 @@ export interface SentTransaction {
 }
 
 /**
- * How to broadcast the funding transaction(s). Either:
+ * How to broadcast a bundle's transactions. Either:
  * - an **ethers-style signer** — an object with `sendTransaction` (a connected `Wallet`/`Signer`);
- *   when it also exposes `getAddress` + `provider`, the executor skips a redundant `approve` by
- *   reading the current allowance first; or
+ *   when it also exposes `getAddress` + `provider`, the bundle can skip a redundant first step
+ *   (an already-sufficient `approve`, or an already-deployed vault) by reading chain state first; or
  * - a **signing/send function** `(tx) => hash | SentTransaction`, for custom wallets, relays or
- *   bespoke signing. Make it resolve only once the tx is mined, or the `approve`→`call` ordering
- *   is not guaranteed (or pass `skipApprove`).
+ *   bespoke signing. Make it resolve only once the tx is mined, or ordering between steps is not
+ *   guaranteed.
  */
 export type EvmTransactionSender =
   | ((tx: EvmTransactionRequest) => Promise<SentTransaction | string>)
@@ -449,53 +439,84 @@ export type EvmTransactionSender =
       provider?: unknown;
     };
 
-export interface FundingSendOptions {
-  /** Skip the ERC-20 `approve` (you know the funder already approved enough). */
-  skipApprove?: boolean;
+export interface BundleSendOptions {
   /** Confirmations to wait for each tx, when the sender returns a waitable response. */
   confirmations?: number;
+  /** Funding bundles: skip the ERC-20 `approve` (you know the funder already approved enough). */
+  skipApprove?: boolean;
+  /** Claim bundles: skip the vault `deploy` (you know the vault is already deployed). */
+  skipDeploy?: boolean;
 }
 
-export interface FundingSendResult {
-  /** The `approve` tx hash, if one was sent. */
-  approveHash?: string;
-  /** The funding (`call`) tx hash. */
-  hash: string;
-}
-
-async function settle(
-  sent: SentTransaction | string,
-  confirmations?: number,
-): Promise<string> {
-  if (typeof sent === 'string') return sent;
-  if (sent && typeof sent.wait === 'function') {
-    await sent.wait(confirmations);
-  }
-  return sent?.hash ?? String(sent);
+/** The transaction hashes a bundle sent, in order (skipped optional steps omitted). */
+export interface TransactionBundleResult {
+  hashes: string[];
 }
 
 /**
- * Broadcast a funding plan with the caller's signer: send `approve` first (waiting for it to mine)
- * when present and needed, then the funding `call`. With an ethers-style signer that exposes
- * `getAddress`/`provider`, a sufficient existing allowance is detected and `approve` is skipped.
- * Reusable across P2ID and payout funding plans.
+ * An ordered set of unsigned transactions and a `send` to broadcast them. The SDK has no provider,
+ * so it never signs or broadcasts: either `send` them with a signer you pass, or take the raw
+ * `transactions` (e.g. into a Safe/multisig). Steps are ordered — a later step depends on earlier
+ * ones having mined.
  */
-export async function sendFundingPlan(
-  plan: FundingTransactionPlan,
+export interface TransactionBundle {
+  /** The ordered unsigned transactions. Feed these into a Safe/multisig as-is. */
+  transactions: TransactionCall[];
+  /** Broadcast the transactions in order with a signer or send-function; returns the hashes. */
+  send(
+    sender: EvmTransactionSender,
+    options?: BundleSendOptions,
+  ): Promise<TransactionBundleResult>;
+}
+
+/** Resolve a sender into a `(tx) => SentTransaction | string` and the signer object (if any). */
+export function normalizeSender(sender: EvmTransactionSender): {
+  signerObject: Extract<EvmTransactionSender, { sendTransaction: unknown }> | null;
+  sendTx: (tx: EvmTransactionRequest) => Promise<SentTransaction | string>;
+} {
+  if (typeof sender === 'function') {
+    return { signerObject: null, sendTx: sender };
+  }
+  return { signerObject: sender, sendTx: (tx) => sender.sendTransaction(tx) };
+}
+
+/** Broadcast one call and resolve to its hash (waiting for it to mine when the sender can wait). */
+export async function sendStep(
+  sendTx: (tx: EvmTransactionRequest) => Promise<SentTransaction | string>,
+  call: TransactionCall,
+  confirmations?: number,
+): Promise<string> {
+  const sent = await sendTx({
+    to: call.to,
+    data: call.data,
+    value: BigInt(call.value),
+    chainId: call.chainId,
+  });
+  if (typeof sent === 'string') return sent;
+  if (sent && typeof sent.wait === 'function') await sent.wait(confirmations);
+  return sent?.hash ?? String(sent);
+}
+
+/** A funding bundle: an optional ERC-20 `approve`, then the funding `call`. */
+export interface FundingTransactionBundle extends TransactionBundle {
+  /** ERC-20 approval the funder sends first (absent for native funding, or when none is needed). */
+  approve?: TransactionCall;
+  /** The funding call itself. */
+  call: TransactionCall;
+}
+
+/** Broadcast a funding bundle: `approve` (if present and not already sufficient) then `call`. */
+async function sendFundingBundle(
+  approve: TransactionCall | undefined,
+  call: TransactionCall,
   sender: EvmTransactionSender,
-  options: FundingSendOptions = {},
-): Promise<FundingSendResult> {
-  const signerObject = typeof sender === 'function' ? null : sender;
-  const sendTx = (tx: EvmTransactionRequest) =>
-    typeof sender === 'function'
-      ? sender(tx)
-      : sender.sendTransaction(tx);
+  options: BundleSendOptions,
+): Promise<TransactionBundleResult> {
+  const { signerObject, sendTx } = normalizeSender(sender);
+  const hashes: string[] = [];
 
-  let approveHash: string | undefined;
-
-  if (plan.approve && !options.skipApprove) {
+  if (approve && !options.skipApprove) {
     let needsApprove = true;
-
     // Best-effort allowance read: only with an ethers-style signer (address + provider).
     if (
       signerObject &&
@@ -503,58 +524,69 @@ export async function sendFundingPlan(
       signerObject.provider
     ) {
       try {
-        const amount = BigInt(String((plan.approve.args ?? [])[1] ?? '0'));
+        const amount = BigInt(String((approve.args ?? [])[1] ?? '0'));
         const owner = await signerObject.getAddress();
         const erc20 = new Contract(
-          plan.approve.to,
+          approve.to,
           ['function allowance(address,address) view returns (uint256)'],
           signerObject as never,
         );
-        const current: bigint = await erc20.allowance(owner, plan.call.to);
+        const current: bigint = await erc20.allowance(owner, call.to);
         needsApprove = current < amount;
       } catch {
         needsApprove = true;
       }
     }
-
-    if (needsApprove) {
-      const sent = await sendTx({
-        to: plan.approve.to,
-        data: plan.approve.data,
-        value: BigInt(plan.approve.value),
-        chainId: plan.approve.chainId,
-      });
-      approveHash = await settle(sent, options.confirmations);
-    }
+    if (needsApprove) hashes.push(await sendStep(sendTx, approve, options.confirmations));
   }
 
-  const sentCall = await sendTx({
-    to: plan.call.to,
-    data: plan.call.data,
-    value: BigInt(plan.call.value),
-    chainId: plan.call.chainId,
-  });
-  const hash = await settle(sentCall, options.confirmations);
-
-  return { approveHash, hash };
+  hashes.push(await sendStep(sendTx, call, options.confirmations));
+  return { hashes };
 }
 
-/** A funding plan with a bound `send` executor (returned by `sdk.p2id.fundIdentity`). */
-export interface ExecutableFundingPlan extends FundingTransactionPlan {
-  /** Broadcast this plan — `approve` (if needed), then the funding `call`. See `sendFundingPlan`. */
-  send(
-    sender: EvmTransactionSender,
-    options?: FundingSendOptions,
-  ): Promise<FundingSendResult>;
+/** Broadcast a bundle's transactions in order, waiting for each; returns the hashes. */
+export async function sendBundleTransactions(
+  transactions: TransactionCall[],
+  sender: EvmTransactionSender,
+  options: BundleSendOptions = {},
+): Promise<TransactionBundleResult> {
+  const { sendTx } = normalizeSender(sender);
+  const hashes: string[] = [];
+  for (const call of transactions) {
+    hashes.push(await sendStep(sendTx, call, options.confirmations));
+  }
+  return { hashes };
 }
 
-/** Attach a `send` executor to a pure funding plan. */
-export function toExecutableFundingPlan(
-  plan: FundingTransactionPlan,
-): ExecutableFundingPlan {
+/**
+ * Wrap transactions in a `TransactionBundle` (ordered, sent in sequence) merged with domain-specific
+ * named fields. For bundles whose steps need no allowance/deploy skip logic (e.g. a single claim tx).
+ */
+export function makeBundle<T extends object>(
+  transactions: TransactionCall[],
+  named: T,
+): T & TransactionBundle {
   return {
-    ...plan,
-    send: (sender, options) => sendFundingPlan(plan, sender, options),
+    ...named,
+    transactions,
+    send: (sender, options = {}) =>
+      sendBundleTransactions(transactions, sender, options),
+  } as T & TransactionBundle;
+}
+
+/** Assemble a funding bundle with its `send` bound. */
+export function makeFundingBundle(
+  approve: TransactionCall | undefined,
+  call: TransactionCall,
+): FundingTransactionBundle {
+  const transactions = approve ? [approve, call] : [call];
+  const bundle: FundingTransactionBundle = {
+    approve,
+    call,
+    transactions,
+    send: (sender, options = {}) =>
+      sendFundingBundle(approve, call, sender, options),
   };
+  return bundle;
 }
 
