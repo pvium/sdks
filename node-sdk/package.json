@@ -19,6 +19,14 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "node --test test/*.test.js",
+    "test:live": "npm run build && node --test --env-file-if-exists=.env test/live/*.test.js",
+    "test:fund-p2id": "npm run build && node --experimental-strip-types --test --env-file-if-exists=.env test/live/fund-p2id.test.mts",
+    "test:fund-p2id-solana": "npm run build && node --experimental-strip-types --test --env-file-if-exists=.env test/live/fund-p2id-solana.test.mts",
+    "test:fund-batch": "npm run build && node --experimental-strip-types --test --env-file-if-exists=.env test/live/fund-batch.test.mts",
+    "test:claim-p2id": "npm run build && node --experimental-strip-types --test --env-file-if-exists=.env test/live/claim-p2id.test.mts",
+    "test:claim-p2id-constraint": "npm run build && node --experimental-strip-types --test --env-file-if-exists=.env test/live/claim-p2id-constraint.test.mts",
+    "test:claim-scheduled": "npm run build && node --experimental-strip-types --test --env-file-if-exists=.env test/live/claim-scheduled.test.mts",
+    "test:claim-escrow": "npm run build && node --experimental-strip-types --test --env-file-if-exists=.env test/live/claim-escrow.test.mts",
     "clean": "rm -rf dist"
   },
   "keywords": [
@@ -29,11 +37,13 @@
   ],
   "license": "MIT",
   "devDependencies": {
+    "@solana/web3.js": "^1.95.0",
     "@types/crypto-js": "^4.2.2",
+    "bs58": "^6.0.0",
     "typescript": "^5.8.2"
   },
   "dependencies": {
-    "@pvium/p2id-core": "^1.0.1",
+    "@pvium/p2id-core": "^1.2.0",
     "crypto-js": "^4.2.0",
     "ethers": "^6.16.0",
     "keccak256": "^1.0.6",

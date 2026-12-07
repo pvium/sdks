@@ -3,6 +3,7 @@ import { PviumHttpClient, PviumSdkConfig } from "./client";
 import { PviumInviteService } from "./invites";
 import { PviumOAuth } from "./oauth";
 import { PviumPayoutService } from "./payout";
+import { PviumP2idService } from "./p2id";
 export {
   PviumApiError,
   getPviumAuthErrorCode,
@@ -110,8 +111,12 @@ export { PviumInviteService } from "./invites";
 export {
   computeSigningKeyAuthorizationHash,
   computeScheduledPayoutHash,
+  computePayoutSnapshotHash,
   createPayoutNonce,
   generateInstantPayoutHash,
+  buildPayoutClaimTransaction,
+  payoutClaimParamsFromRow,
+  UNIVERSAL_DEX_ROUTER_CLAIM_ABI,
   IsPoolPayoutType,
   PayoutFinalization,
   PayoutIntent,
@@ -151,10 +156,21 @@ export type {
   PayoutCurrencyInput,
   PayoutFinalizeOptions,
   PayoutFundingCall,
+  PayoutFundingContracts,
+  BuildPayoutClaimTransactionParams,
+  PayoutClaimBundle,
+  PayoutClaimSignerAuthorization,
+  PayoutEscrowClaimData,
+  PayoutClaimRow,
+  PayoutClaimRowPayment,
+  PayoutClaimParamsFromRow,
   PayoutListQuery,
   PayoutMessageSignature,
   PayoutMessageSigner,
   PayoutPayment,
+  PayoutIdentityReceiver,
+  CreatePayoutPaymentInput,
+  CreatePayoutPaymentWithoutTokenInput,
   PayoutPaymentsListQuery,
   PayoutPayabilityIdentity,
   PayoutPayabilityBlocker,
@@ -192,6 +208,7 @@ export class PviumSdk {
   readonly invites: PviumInviteService;
   readonly oauth: PviumOAuth;
   readonly payout: PviumPayoutService;
+  readonly p2id: PviumP2idService;
 
   constructor(config: PviumSdkConfig) {
     this.http = new PviumHttpClient(config);
@@ -199,6 +216,7 @@ export class PviumSdk {
     this.invites = new PviumInviteService(this.http, config);
     this.oauth = new PviumOAuth(this.http, config);
     this.payout = new PviumPayoutService(this.http, config);
+    this.p2id = new PviumP2idService(config);
   }
 
   static init(config: PviumSdkConfig): PviumSdk {
@@ -206,3 +224,74 @@ export class PviumSdk {
   }
 }
 export { P2ID_IDENTITY_TYPES } from './payout';
+export {
+  PviumP2idService,
+  buildP2idFundingTransaction,
+  buildP2idClaimTransaction,
+  encodeVaultProof,
+  p2idConstraintCommitment,
+  p2idConstraintDigest,
+  signP2idConstraint,
+  DEFAULT_P2ID_REFUND_WINDOW_SECONDS,
+  P2ID_FACTORY_FUNDING_ABI,
+  P2ID_VAULT_CLAIM_ABI,
+  P2ID_FACTORY_DEPLOY_ABI,
+  P2ID_VERIFIER_EIP712_NAME,
+  P2ID_VERIFIER_EIP712_VERSION,
+} from './p2id';
+export type {
+  BuildP2idFundingTransactionParams,
+  BuildP2idClaimTransactionParams,
+  P2idClaimBundle,
+  P2idClaimProof,
+  P2idAttestation,
+  P2idConstraint,
+  P2idConstraintSigner,
+} from './p2id';
+export {
+  buildP2idSolanaFundingTransaction,
+  decodeVaultDepositSeq,
+  isSolanaChain,
+  p2idSolanaAddress,
+  p2idSolanaAddressForHash,
+  solanaRpcAccountReader,
+  SOLANA_TOKEN_PROGRAM_ID,
+  SOLANA_TOKEN_2022_PROGRAM_ID,
+} from './p2id-solana';
+export type {
+  BuildP2idSolanaFundingTransactionParams,
+  P2idSolanaChain,
+  P2idSolanaFundingBundle,
+  SolanaAccountMeta,
+  SolanaAccountReader,
+  SolanaBundleSendOptions,
+  SolanaFundingSendResult,
+  SolanaInstruction,
+  SolanaInstructionSender,
+  SolanaPubkey,
+} from './p2id-solana';
+export {
+  buildPayoutFundingTransaction,
+  p2idEnvironmentForChain,
+  UNIVERSAL_DEX_ROUTER_FUNDING_ABI,
+  ERC20_APPROVE_ABI,
+  ZERO_ADDRESS,
+  ZERO_BYTES32,
+} from './funding';
+export type {
+  BuildPayoutFundingTransactionParams,
+  BundleSendOptions,
+  EvmTransactionRequest,
+  EvmTransactionSender,
+  FundingSwapSummary,
+  FundingTransactionBundle,
+  InstantFundingPayout,
+  PayoutFundingType,
+  SentTransaction,
+  TransactionBundle,
+  TransactionBundleResult,
+  TransactionCall,
+} from './funding';
+
+export type * from './p2id-subscriptions';
+export type * from './p2id-constraints';

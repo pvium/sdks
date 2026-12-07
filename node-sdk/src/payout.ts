@@ -1,5 +1,6 @@
 import {
   AbiCoder,
+  Interface,
   Wallet,
   getAddress,
   getBytes,
@@ -7,6 +8,7 @@ import {
   keccak256,
   parseUnits,
   solidityPacked,
+  toUtf8Bytes,
 } from 'ethers';
 import { MerkleTree } from 'merkletreejs';
 import { p2idAddress } from '@pvium/p2id-core';
@@ -16,6 +18,20 @@ import {
   resolvePviumConsentHost,
 } from './client';
 import { ApiMeta, RequestOptions } from './types';
+import {
+  BuildPayoutFundingTransactionParams,
+  FundingTransactionBundle,
+  InstantFundingPayout,
+  PayoutFundingType,
+  TransactionBundle,
+  TransactionCall,
+  ZERO_ADDRESS,
+  buildPayoutFundingTransaction,
+  makeBundle,
+  p2idEnvironmentForChain,
+  serializeArgs,
+  toBigInt as toFundingBigInt,
+} from './funding';
 
 export enum PayoutType {
   Instant = 'Instant',
@@ -71,6 +87,9 @@ export interface PayoutPayment {
   publicId?: string;
   claimDate?: number;
   claimEnd?: number;
+  /** Present when `receiver` was derived from an identity (P2ID vault). Sent for backend verification. */
+  identityType?: string;
+  identityValue?: string;
 }
 
 export type PayoutPaymentWithoutToken = Omit<
@@ -79,6 +98,28 @@ export type PayoutPaymentWithoutToken = Omit<
 > & {
   token?: never;
   tokenSymbol?: never;
+};
+
+/**
+ * An identity receiver. Passing this as a payment's `receiver` to `create`/`createFinalized`
+ * tells the SDK to derive the identity's P2ID vault address (pay-to-identity); the backend
+ * re-derives and verifies it. Deterministic "pay this identity's vault" — distinct from
+ * `resolveRecipients`, which looks up a registered user's real wallet.
+ */
+export interface PayoutIdentityReceiver {
+  identityType: string;
+  identityValue: string;
+}
+
+export type CreatePayoutPaymentInput = Omit<PayoutPayment, 'receiver'> & {
+  receiver: string | PayoutIdentityReceiver;
+};
+
+export type CreatePayoutPaymentWithoutTokenInput = Omit<
+  PayoutPaymentWithoutToken,
+  'receiver'
+> & {
+  receiver: string | PayoutIdentityReceiver;
 };
 
 interface CreatePayoutBaseInput {
@@ -99,17 +140,17 @@ export type CreatePayoutInput =
   | (CreatePayoutBaseInput & {
       type: PayoutTypeInput;
       payoutCurrency: PayoutCurrencyInput;
-      payments?: PayoutPaymentWithoutToken[];
+      payments?: CreatePayoutPaymentWithoutTokenInput[];
     })
   | (CreatePayoutBaseInput & {
       type?: PayoutTypeInput;
       payoutCurrency?: undefined;
-      payments?: PayoutPayment[];
+      payments?: CreatePayoutPaymentInput[];
     })
   | (CreatePayoutBaseInput & {
       type?: PayoutType.Instant | 'Instant';
       payoutCurrency?: PayoutCurrencyInput;
-      payments?: PayoutPayment[];
+      payments?: CreatePayoutPaymentInput[];
     });
 
 export interface AddPayoutPaymentsInput {
@@ -493,25 +534,461 @@ export interface PayoutFundingCall {
   args?: unknown[];
 }
 
+/** The on-chain funding contracts for a chain, as resolved from platform settings. */
+export interface PayoutFundingContracts {
+  /** UniversalDexRouter — the funding entry point every batch funding type routes through. */
+  router: string;
+  /** MerkleBatchPayout for Scheduled payouts, if configured. */
+  merkleBatchPayout?: string;
+  /** EscrowBatchPayout for Pool/Escrow payouts, if configured. */
+  escrowBatchPayout?: string;
+}
+
+/** The slice of `/settings` the SDK reads for funding-transaction construction. */
+interface PviumSettings {
+  contracts?: {
+    swapContractsV2?: Record<string, string[]>;
+    merkleContracts?: Record<string, { current?: string; history?: string[] }>;
+    escrowContracts?: Record<string, { current?: string; history?: string[] }>;
+  };
+  [key: string]: unknown;
+}
+
+/** Normalize a payout chain to the key platform settings uses for its contract maps. */
+function resolveSettingsChainKey(chain: string): string {
+  return CHAIN_ALIASES[chain.toLowerCase().replace(/\s+/g, '')] ?? chain;
+}
+
+// ---------------------------------------------------------------------------
+// Claiming a funded batch payout — a payee sweeps their merkle leaf from the
+// MerkleBatchPayout (Scheduled) or EscrowBatchPayout (Pool/Escrow) via the
+// UniversalDexRouter. All inputs come from the backend claims row; the claim is
+// permissionless (anyone may submit; funds go to the leaf `receiver`).
+// ---------------------------------------------------------------------------
+
+/** The router's claim entrypoints (both nonpayable — a claim never carries value). */
+export const UNIVERSAL_DEX_ROUTER_CLAIM_ABI = [
+  'function claimMerkleBatchPayment(address merkleBatchPayoutContract,bytes32 batchId,address receiverAddress,uint256 amount,uint256 claimDate,string memo,bytes32[] merkleProof)',
+  'function claimEscrowPayment(address escrowBatchPayoutContract,bytes32 escrowBatchId,bytes32 scheduledBatchHash,bytes32 merkleRoot,address receiverAddress,uint256 amount,uint256 claimDate,string memo,bytes rootSignature,bytes32[] merkleProof,(address signingKey,uint256 transactionMax,uint256 totalMax,uint256 expiration,uint256 timestamp,bytes signature) signerAuthorization)',
+] as const;
+
+const claimRouterInterface = new Interface(UNIVERSAL_DEX_ROUTER_CLAIM_ABI);
+
+/** The batch's payout-signing-key authorization, as served in the claims row (`scheduledBatch.payoutAuth`). */
+export interface PayoutClaimSignerAuthorization {
+  signingKey: string;
+  transactionMax: number | string | bigint;
+  totalMax: number | string | bigint;
+  expiration: number | string | bigint;
+  timestamp: number | string | bigint;
+  signature: string;
+}
+
+export interface BuildPayoutClaimTransactionParams {
+  /** `Scheduled` (merkle) or `Escrow`/`Pool`. Inferred as escrow when `escrowBatchPayout` is set. */
+  type?: PayoutFundingType | string;
+  chainId?: number;
+  /** UniversalDexRouter address (the claim `to`). */
+  routerAddress: string;
+  /** Scheduled: the MerkleBatchPayout contract (from the claims row's `merkleBatchContract`). */
+  merkleBatchPayout?: string;
+  /** Escrow/Pool: the EscrowBatchPayout contract. */
+  escrowBatchPayout?: string;
+  /** On-chain batch id: `contractBatchId` for Scheduled, `escrowBatchId` for Escrow. */
+  batchId: HexString;
+  /** The merkle leaf receiver (the payee wallet); funds go here regardless of who submits. */
+  receiver: string;
+  /** Leaf amount in base units. */
+  amount: bigint | string;
+  /** Leaf claim date (unix seconds). */
+  claimDate: number | bigint;
+  /** Leaf memo (must match what the backend hashed into the leaf). */
+  memo?: string;
+  /** The receiver's merkle proof (`bytes32[]`), from the claims row. */
+  merkleProof: string[];
+  /** Escrow only: the scheduled child batch's `batchHash`. */
+  scheduledBatchHash?: HexString;
+  /** Escrow only: the scheduled child's `merkleRoot`. */
+  merkleRoot?: HexString;
+  /** Escrow only: the funding root signature (raw sig hex, or a `timestamp:signer:signature` string). */
+  rootSignature?: string;
+  /** Escrow only: the batch's payout-signing-key authorization (omit for the zero authorization). */
+  signerAuthorization?: PayoutClaimSignerAuthorization;
+}
+
+/** The unsigned claim transaction, as a `TransactionBundle` with a bound `send`. */
+export interface PayoutClaimBundle extends TransactionBundle {
+  /** The claim call (to the router); never carries value. */
+  claim: TransactionCall;
+}
+
+/** Take the signature bytes from a raw hex sig or a `timestamp:signer:signature` string. */
+function resolveRootSignature(value: string): string {
+  const v = String(value ?? '').trim();
+  if (v.includes(':')) return v.split(':').pop() as string;
+  return v;
+}
+
+/**
+ * Build the unsigned transaction to claim (sweep) a payee's leaf from a funded batch payout, through
+ * the UniversalDexRouter — `claimMerkleBatchPayment` for Scheduled, `claimEscrowPayment` for
+ * Escrow/Pool. Every input comes from the backend claims row (batch id, leaf, merkle proof, and for
+ * escrow the root signature + signer authorization); the SDK does not recompute them. The claim is
+ * permissionless and carries no value — funds go to `receiver`. Claimable only at/after `claimDate`
+ * (and before `claimDate + gracePeriod` when a grace period is set); the SDK does not enforce timing.
+ */
+export function buildPayoutClaimTransaction(
+  params: BuildPayoutClaimTransactionParams,
+): PayoutClaimBundle {
+  const router = getAddress(params.routerAddress);
+  const receiver = getAddress(params.receiver);
+  const amount = toFundingBigInt(params.amount, 'amount');
+  const claimDate = toFundingBigInt(params.claimDate, 'claimDate');
+  const memo = params.memo ?? '';
+  const merkleProof = params.merkleProof ?? [];
+  const chainId = params.chainId;
+  const isEscrow =
+    params.type === 'Escrow' ||
+    params.type === 'Pool' ||
+    Boolean(params.escrowBatchPayout);
+
+  let functionName: string;
+  let args: unknown[];
+  if (isEscrow) {
+    if (!params.escrowBatchPayout) {
+      throw new Error('escrowBatchPayout is required for an escrow/pool claim');
+    }
+    if (!params.scheduledBatchHash) throw new Error('scheduledBatchHash is required for an escrow/pool claim');
+    if (!params.merkleRoot) throw new Error('merkleRoot is required for an escrow/pool claim');
+    const auth = params.signerAuthorization;
+    const authTuple = auth
+      ? [
+          getAddress(auth.signingKey),
+          toFundingBigInt(auth.transactionMax, 'transactionMax'),
+          toFundingBigInt(auth.totalMax, 'totalMax'),
+          toFundingBigInt(auth.expiration, 'expiration'),
+          toFundingBigInt(auth.timestamp, 'timestamp'),
+          auth.signature,
+        ]
+      : [ZERO_ADDRESS, 0n, 0n, 0n, 0n, '0x'];
+    functionName = 'claimEscrowPayment';
+    args = [
+      getAddress(params.escrowBatchPayout),
+      params.batchId,
+      params.scheduledBatchHash,
+      params.merkleRoot,
+      receiver,
+      amount,
+      claimDate,
+      memo,
+      resolveRootSignature(params.rootSignature ?? '0x'),
+      merkleProof,
+      authTuple,
+    ];
+  } else {
+    if (!params.merkleBatchPayout) {
+      throw new Error('merkleBatchPayout is required for a scheduled claim');
+    }
+    functionName = 'claimMerkleBatchPayment';
+    args = [
+      getAddress(params.merkleBatchPayout),
+      params.batchId,
+      receiver,
+      amount,
+      claimDate,
+      memo,
+      merkleProof,
+    ];
+  }
+
+  const claim: TransactionCall = {
+    chainId,
+    to: router,
+    data: claimRouterInterface.encodeFunctionData(functionName, args) as HexString,
+    value: '0',
+    functionName,
+    abi: [
+      UNIVERSAL_DEX_ROUTER_CLAIM_ABI.find((f) =>
+        f.includes(`function ${functionName}(`),
+      )!,
+    ],
+    args: serializeArgs(args),
+  };
+
+  return makeBundle([claim], { claim });
+}
+
+/** Assemble the escrow-claim payload surfaced at finalize (derives the pool's on-chain batch id). */
+function buildEscrowClaimData(input: {
+  escrowBatchHash: HexString;
+  scheduledBatchHash: HexString;
+  merkleRoot: HexString;
+  signerAddress: string;
+  rootSignature: string;
+}): PayoutEscrowClaimData {
+  const escrowBatchId = keccak256(
+    solidityPacked(
+      ['address', 'bytes32'],
+      [getAddress(input.signerAddress), input.escrowBatchHash],
+    ),
+  ) as HexString;
+  return {
+    escrowBatchHash: input.escrowBatchHash,
+    escrowBatchId,
+    scheduledBatchHash: input.scheduledBatchHash,
+    merkleRoot: input.merkleRoot,
+    rootSignature: input.rootSignature,
+  };
+}
+
+/** One payment within a `listClaims` row — the payee's leaf in a batch. */
+export interface PayoutClaimRowPayment {
+  receiver: string;
+  /** Decimal amount (e.g. `"5"`), converted to base units with `decimals` to rebuild the leaf. */
+  amount: number | string;
+  decimals?: number | null;
+  claimDate?: number | string | null;
+  memo?: string | null;
+  merkleProof?: string[] | null;
+  claimedAt?: string | null;
+}
+
+/**
+ * A row from `GET /v1/batch-payments/claims` (`sdk.payout.listClaims`). Loosely typed on purpose —
+ * the backend carries extra display fields; the mapper reads only what a claim needs. For an escrow
+ * row the top level is the pool batch (its `contractBatchId`, `merkleBatchContract`) and the funded
+ * child sits under `scheduledBatch`.
+ */
+export interface PayoutClaimRow {
+  source?: string;
+  paymentType?: string;
+  chain?: string;
+  contractBatchId?: string | null;
+  merkleRoot?: string | null;
+  merkleBatchContract?: string | null;
+  batchContract?: string | null;
+  fundingSignature?: string | null;
+  payments?: PayoutClaimRowPayment[];
+  scheduledBatch?: {
+    batchHash?: string | null;
+    merkleRoot?: string | null;
+    fundingSignature?: string | null;
+    contractBatchId?: string | null;
+    payoutAuth?: (PayoutClaimSignerAuthorization & { active?: boolean }) | null;
+  } | null;
+}
+
+/** Claim params with the router left for the service to resolve from `chain`. */
+export type PayoutClaimParamsFromRow = Omit<
+  BuildPayoutClaimTransactionParams,
+  'routerAddress'
+> & { chain?: string };
+
+/**
+ * Turn one `listClaims` row into `payout.claim(...)` params for a receiver (defaults to the row's
+ * single unclaimed payment; pass `receiver` when a row has several). Converts the decimal leaf amount
+ * to base units exactly as the backend hashed it (`parseUnits(amount, decimals)`), picks the merkle
+ * vs escrow shape from the row, and wires the escrow root signature + signer authorization. The
+ * router and payout contract are resolved by `payout.claim` from the chain's settings.
+ */
+export function payoutClaimParamsFromRow(
+  row: PayoutClaimRow,
+  receiver?: string,
+): PayoutClaimParamsFromRow {
+  if (!row || typeof row !== 'object') {
+    throw new Error('payoutClaimParamsFromRow: a claims row is required');
+  }
+  const payments = Array.isArray(row.payments) ? row.payments : [];
+  if (payments.length === 0) {
+    throw new Error('payoutClaimParamsFromRow: the row has no payments to claim');
+  }
+
+  let payment: PayoutClaimRowPayment | undefined;
+  if (receiver) {
+    const want = receiver.toLowerCase();
+    payment = payments.find(
+      (p) => String(p.receiver || '').toLowerCase() === want,
+    );
+    if (!payment) {
+      throw new Error(
+        `payoutClaimParamsFromRow: no payment for receiver ${receiver} in this row`,
+      );
+    }
+  } else {
+    const unclaimed = payments.filter((p) => !p.claimedAt);
+    const pool = unclaimed.length ? unclaimed : payments;
+    if (pool.length !== 1) {
+      throw new Error(
+        'payoutClaimParamsFromRow: the row has multiple payments — pass a `receiver` to pick one',
+      );
+    }
+    payment = pool[0];
+  }
+
+  if (!row.contractBatchId) {
+    throw new Error(
+      'payoutClaimParamsFromRow: the row is missing contractBatchId (batch not funded yet?)',
+    );
+  }
+
+  const amount = parseUnits(
+    String(payment.amount ?? '0'),
+    Number(payment.decimals ?? 18),
+  ).toString();
+  const claimDate = Number(payment.claimDate ?? 0);
+  const memo = payment.memo ?? '';
+  const merkleProof = Array.isArray(payment.merkleProof)
+    ? payment.merkleProof
+    : [];
+  const payoutContract =
+    row.merkleBatchContract || row.batchContract || undefined;
+
+  const isEscrow =
+    row.paymentType === 'Escrow' ||
+    row.paymentType === 'Pool' ||
+    Boolean(row.scheduledBatch);
+
+  if (isEscrow) {
+    const sb = row.scheduledBatch || {};
+    if (!sb.batchHash || !sb.merkleRoot) {
+      throw new Error(
+        'payoutClaimParamsFromRow: escrow row is missing scheduledBatch.batchHash/merkleRoot',
+      );
+    }
+    const auth = sb.payoutAuth;
+    const signerAuthorization =
+      auth && auth.signingKey && auth.signature
+        ? {
+            signingKey: auth.signingKey,
+            transactionMax: auth.transactionMax,
+            totalMax: auth.totalMax,
+            expiration: auth.expiration,
+            timestamp: auth.timestamp,
+            signature: auth.signature,
+          }
+        : undefined;
+    return {
+      type: 'Escrow',
+      chain: row.chain,
+      escrowBatchPayout: payoutContract,
+      batchId: row.contractBatchId as HexString,
+      receiver: payment.receiver,
+      amount,
+      claimDate,
+      memo,
+      merkleProof,
+      scheduledBatchHash: sb.batchHash as HexString,
+      merkleRoot: sb.merkleRoot as HexString,
+      rootSignature: sb.fundingSignature ?? undefined,
+      signerAuthorization,
+    };
+  }
+
+  return {
+    type: 'Scheduled',
+    chain: row.chain,
+    merkleBatchPayout: payoutContract,
+    batchId: row.contractBatchId as HexString,
+    receiver: payment.receiver,
+    amount,
+    claimDate,
+    memo,
+    merkleProof,
+  };
+}
+
 export interface FinalizePayoutData {
   payout: PayoutRecord;
   fundingUrl?: string;
   fundingCall?: PayoutFundingCall;
+  /**
+   * The unsigned on-chain funding transaction(s) to sign and broadcast — the automatable
+   * alternative to opening `fundingUrl`. Built by `createFundingTransaction` from the finalized
+   * batch; present only when the funding contract addresses resolve for the chain.
+   */
+  fundingTransaction?: FundingTransactionBundle;
   batchDataHash: HexString;
   batchHash?: HexString;
   merkleRoot?: HexString;
+  /**
+   * Per-receiver merkle proofs for a Scheduled payout (the data a payee needs to claim their leaf).
+   * Present for Scheduled finalizations; pass a receiver's `proof` to `payout.claim(...)`.
+   */
+  proofs?: Array<{ receiver: string; proof: string[] }>;
+  /**
+   * Escrow claim inputs — present only when this Scheduled batch is funded through a linked payout
+   * pool. Spread it into `payout.claim({ type: 'Escrow', ... })` (with a receiver's `proofs` entry,
+   * and the batch's signer authorization if one was set) to claim-on-behalf exactly like Scheduled.
+   */
+  escrowClaim?: PayoutEscrowClaimData;
+}
+
+/**
+ * Escrow/Pool claim inputs produced at finalize when a Scheduled batch is funded through a linked
+ * payout pool — everything `payout.claim({ type: 'Escrow', ... })` needs except the per-receiver
+ * `proofs` entry and (if the pool delegates to a hot key) the signer authorization.
+ */
+export interface PayoutEscrowClaimData {
+  /** The parent pool's `batchHash`. */
+  escrowBatchHash: HexString;
+  /** The pool's on-chain batch id: `keccak256(abi.encodePacked(signer, escrowBatchHash))`. */
+  escrowBatchId: HexString;
+  /** This scheduled child batch's `batchHash` (the escrow claim's `scheduledBatchHash`). */
+  scheduledBatchHash: HexString;
+  /** This batch's `merkleRoot`. */
+  merkleRoot: HexString;
+  /** Signature over `keccak256(escrowBatchHash, merkleRoot)` — the escrow claim's `rootSignature`. */
+  rootSignature: string;
 }
 
 /** The resolve `error.reason` marking an identity as unregistered (not on Pvium) — P2ID-eligible. */
 const UNREGISTERED_REASON = 'Recipient is not a Pvium user';
 
-/** Map a batch chain to a P2ID environment: testnets/localhost derive against the sandbox factory. */
-function p2idEnvironmentForChain(chain?: string): 'production' | 'sandbox' {
-  const c = (chain ?? '').toLowerCase();
-  if (c.includes('testnet') || c.includes('sepolia') || c.includes('local')) {
-    return 'sandbox';
-  }
-  return 'production';
+/**
+ * Identity types supported as P2ID payout receivers (`twitter` is an alias of `x`). The backend
+ * enforces the same set; this guard just fails fast before a network round-trip.
+ */
+const P2ID_SUPPORTED_RECEIVER_TYPES = new Set([
+  'email',
+  'x',
+  'twitter',
+  'github',
+  'discord',
+  'telegram',
+]);
+
+/**
+ * Resolve any identity receivers in a create payload to their P2ID vault addresses, deriving
+ * client-side via `@pvium/p2id-core`. Identity payments keep `identityType`/`identityValue` so the
+ * backend can re-derive and verify the vault before creating. Address receivers pass through.
+ */
+function resolveCreatePaymentReceivers(
+  payments:
+    | ReadonlyArray<CreatePayoutPaymentInput | CreatePayoutPaymentWithoutTokenInput>
+    | undefined,
+  chain: string,
+): PayoutPayment[] | undefined {
+  if (!payments) return undefined;
+  const environment = p2idEnvironmentForChain(chain);
+  return payments.map((payment) => {
+    const { receiver, ...rest } = payment;
+    if (typeof receiver === 'string') {
+      return { ...rest, receiver } as PayoutPayment;
+    }
+    const identityType = receiver.identityType;
+    if (!P2ID_SUPPORTED_RECEIVER_TYPES.has(String(identityType).toLowerCase())) {
+      throw new Error(
+        `Identity type "${identityType}" is not supported for P2ID payouts. Supported: email, x, github, discord, telegram`,
+      );
+    }
+    const identityValue = String(receiver.identityValue ?? '').replace(/^@/, '');
+    const vault = p2idAddress({
+      identityType: identityType as never,
+      identityValue,
+      environment,
+    });
+    return { ...rest, receiver: vault, identityType, identityValue } as PayoutPayment;
+  });
 }
 
 export class PayoutIntent implements PayoutRecord {
@@ -580,6 +1057,15 @@ export class PayoutIntent implements PayoutRecord {
     options?: RequestOptions,
   ): Promise<PayoutApiResponse<AddPayoutRecipientsResult>> {
     return this.service.addRecipients(this.id, input, options);
+  }
+
+  /**
+   * Integrity snapshot of this batch's current payments — see `computePayoutSnapshotHash`.
+   * Capture it right after `create`, and compare it against a fresh `get(...).snapshotHash()`
+   * before signing at `finalize` to be sure the draft was not tampered with in between.
+   */
+  snapshotHash(): HexString {
+    return computePayoutSnapshotHash(this.payments);
   }
 
   async isPayable(
@@ -750,9 +1236,12 @@ export class PayoutFinalization implements PayoutApiResponse<FinalizePayoutData>
   readonly payout: PayoutIntent;
   readonly fundingUrl?: string;
   readonly fundingCall?: PayoutFundingCall;
+  readonly fundingTransaction?: FundingTransactionBundle;
   readonly batchDataHash: HexString;
   readonly batchHash?: HexString;
   readonly merkleRoot?: HexString;
+  readonly proofs?: Array<{ receiver: string; proof: string[] }>;
+  readonly escrowClaim?: PayoutEscrowClaimData;
 
   constructor(
     service: PviumPayoutService,
@@ -764,9 +1253,12 @@ export class PayoutFinalization implements PayoutApiResponse<FinalizePayoutData>
     this.payout = new PayoutIntent(service, meta, data.payout);
     this.fundingUrl = data.fundingUrl;
     this.fundingCall = data.fundingCall;
+    this.fundingTransaction = data.fundingTransaction;
     this.batchDataHash = data.batchDataHash;
     this.batchHash = data.batchHash;
     this.merkleRoot = data.merkleRoot;
+    this.proofs = data.proofs;
+    this.escrowClaim = data.escrowClaim;
   }
 }
 
@@ -1152,6 +1644,41 @@ function generateMerkleTreeForPayout(
   });
 
   return { merkleRoot, proofs };
+}
+
+/** Canonical decimal string for an amount so 5, "5", "5.0", "5.00" all hash identically. */
+function canonicalizeSnapshotAmount(amount: number | string): string {
+  let s = (typeof amount === 'number' ? amount.toString() : String(amount)).trim();
+  if (s.includes('.')) {
+    s = s.replace(/0+$/, '').replace(/\.$/, '');
+  }
+  return s === '' || s === '-' ? '0' : s;
+}
+
+/**
+ * Deterministic, batchHash-free digest over a payout's payment set — a draft "snapshot".
+ * Save it right after `create` and compare it (via `payout.snapshotHash()` on a fresh `get`)
+ * before signing at `finalize`, to detect any tampering with the draft in between. Unlike the
+ * merkle root — whose leaves fold in the finalize-time `batchHash` — this is stable across the
+ * draft lifecycle because it hashes only the committed-claim fields: receiver, amount, claimDate,
+ * memo, canonically ordered. Receivers must be resolved addresses (snapshot the payout returned
+ * by `create()`/`get()`, where identity receivers are already derived to vault addresses).
+ */
+export function computePayoutSnapshotHash(
+  payments: readonly PayoutPayment[] | undefined,
+): HexString {
+  const entries = (payments ?? []).map((p) => ({
+    receiver: String(p.receiver ?? '').toLowerCase(),
+    amount: canonicalizeSnapshotAmount(p.amount),
+    claimDate: Number(p.claimDate ?? 0),
+    memo: p.memo ?? '',
+  }));
+  entries.sort((a, b) => {
+    const ka = `${a.receiver}|${a.amount}|${a.claimDate}|${a.memo}`;
+    const kb = `${b.receiver}|${b.amount}|${b.claimDate}|${b.memo}`;
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+  return keccak256(toUtf8Bytes(JSON.stringify(entries))) as HexString;
 }
 
 async function resolveSignerAddress(
@@ -1693,6 +2220,36 @@ function resolvePayoutChainId(
   return resolvedChainId;
 }
 
+/** Sum payment amounts in base units — the total to fund (= the on-chain claim total). */
+function sumPaymentBaseUnits(payments: PayoutPayment[]): bigint {
+  return payments.reduce((sum, payment) => {
+    if (payment.decimals === undefined) {
+      throw new Error('Payment decimals are required to total the funding amount');
+    }
+    return sum + parseUnits(payment.amount.toString(), payment.decimals);
+  }, 0n);
+}
+
+/** Normalize payments into the `batchPay` payout tuples (base-unit amounts), matching the instant batch hash. */
+function buildInstantFundingPayouts(
+  payments: PayoutPayment[],
+): InstantFundingPayout[] {
+  return payments.map((payment) => {
+    if (payment.decimals === undefined) {
+      throw new Error('Payment decimals are required to build instant funding payouts');
+    }
+    if (!payment.token) {
+      throw new Error('Payment token is required to build instant funding payouts');
+    }
+    return {
+      receiver: normalizeHexAddress(payment.receiver),
+      amount: parseUnits(payment.amount.toString(), payment.decimals),
+      token: normalizeHexAddress(payment.token),
+      memo: payment.memo || '',
+    };
+  });
+}
+
 function normalizePaymentsForSigning(
   payments: PayoutPayment[],
   chain: string,
@@ -1719,6 +2276,7 @@ function normalizePaymentsForSigning(
 export class PviumPayoutService {
   private readonly consentHost: string;
   private readonly clientId?: string;
+  private settingsPromise?: Promise<PviumSettings | undefined>;
 
   constructor(
     private readonly http: PviumHttpClient,
@@ -1726,6 +2284,200 @@ export class PviumPayoutService {
   ) {
     this.consentHost = resolvePviumConsentHost(config);
     this.clientId = config.clientId;
+  }
+
+  /**
+   * Fetch (and cache) the public platform settings — contract addresses, networks — from
+   * `/settings`. Best-effort: returns `undefined` if the request fails so funding-transaction
+   * building can degrade to URL-only without throwing.
+   */
+  private async getSettings(
+    requestOptions?: RequestOptions,
+  ): Promise<PviumSettings | undefined> {
+    if (!this.settingsPromise) {
+      this.settingsPromise = (async () => {
+        try {
+          const response = await this.http.request({
+            method: 'GET',
+            path: '/settings',
+            options: requestOptions,
+          });
+          const body = await this.http.parseResponseBody<{
+            data?: PviumSettings;
+          }>(response);
+          return body?.data;
+        } catch {
+          return undefined;
+        }
+      })();
+    }
+    return this.settingsPromise;
+  }
+
+  /**
+   * Resolve the on-chain funding contract addresses for a chain from platform settings: the
+   * UniversalDexRouter (funding entry point) and the Merkle / Escrow payout contracts it forwards
+   * into. Returns `undefined` when settings are unavailable or the chain is not configured.
+   */
+  async resolveFundingContracts(
+    chain: string,
+    requestOptions?: RequestOptions,
+  ): Promise<PayoutFundingContracts | undefined> {
+    const settings = await this.getSettings(requestOptions);
+    const contracts = settings?.contracts;
+    if (!contracts) return undefined;
+
+    const chainKey = resolveSettingsChainKey(chain);
+    const routers = contracts.swapContractsV2?.[chainKey];
+    const router = Array.isArray(routers) ? routers[0] : undefined;
+    if (!router) return undefined;
+
+    return {
+      router,
+      merkleBatchPayout: contracts.merkleContracts?.[router]?.current,
+      escrowBatchPayout: contracts.escrowContracts?.[router]?.current,
+    };
+  }
+
+  /**
+   * Build the unsigned on-chain funding transaction for a finalized payout — the automatable
+   * alternative to the funding URL. The funder signs and broadcasts it with their own wallet
+   * (the SDK has no provider). This is the single construction `finalize` reuses, and is intended
+   * to become the source of truth the web app funding flow calls too.
+   *
+   * Contract addresses (`routerAddress`, `payoutContractAddress`) are derived from platform
+   * settings when a `chain` is given and they are not passed explicitly.
+   */
+  async createFundingTransaction(
+    params: BuildPayoutFundingTransactionParams & {
+      chain?: string;
+      requestOptions?: RequestOptions;
+    },
+  ): Promise<FundingTransactionBundle> {
+    const { chain, requestOptions, ...rest } = params;
+    let routerAddress = rest.routerAddress;
+    let payoutContractAddress = rest.payoutContractAddress;
+
+    if ((!routerAddress || !payoutContractAddress) && chain) {
+      const contracts = await this.resolveFundingContracts(
+        chain,
+        requestOptions,
+      );
+      if (contracts) {
+        routerAddress = routerAddress || contracts.router;
+        if (!payoutContractAddress) {
+          payoutContractAddress =
+            rest.payoutType === 'Scheduled'
+              ? contracts.merkleBatchPayout
+              : contracts.escrowBatchPayout;
+        }
+      }
+    }
+
+    if (!routerAddress) {
+      throw new Error(
+        'routerAddress is required and could not be resolved from settings for this chain',
+      );
+    }
+
+    return buildPayoutFundingTransaction({
+      ...rest,
+      routerAddress,
+      payoutContractAddress,
+    });
+  }
+
+  /**
+   * List the authenticated payee's claimable batch payouts (`GET /v1/batch-payments/claims`). Each
+   * row carries everything a claim needs: `contractBatchId`/`escrowBatchId`, `merkleBatchContract`,
+   * and per-payment `receiver`/`amount`/`decimals`/`claimDate`/`memo`/`merkleProof` (plus, for
+   * escrow, the nested `scheduledBatch` with `merkleRoot`/`fundingSignature`/`payoutAuth`). Feed a
+   * row into `claim(...)`. (Served to the payee's identity; see the API auth requirements.)
+   */
+  async listClaims(
+    query: { page?: number; perPage?: number; claimStatus?: string } = {},
+    options?: RequestOptions,
+  ): Promise<PayoutApiResponse<PayoutClaimRow[]>> {
+    const response = await this.http.request({
+      method: 'GET',
+      path: '/v1/batch-payments/claims',
+      query: { ...query },
+      options,
+    });
+    return this.parse<PayoutApiResponse<PayoutClaimRow[]>>(response);
+  }
+
+  /**
+   * Build a claim bundle straight from a `listClaims` row — no hand-mapping. Picks the receiver's
+   * payment (defaults to the row's single unclaimed one; pass `receiver` when a row has several),
+   * maps it with `payoutClaimParamsFromRow`, and resolves the router/contract from the chain. Returns
+   * the `TransactionBundle` whose `.send(signer)` broadcasts the claim.
+   */
+  async claimFromRow(
+    row: PayoutClaimRow,
+    options: { receiver?: string; requestOptions?: RequestOptions } = {},
+  ): Promise<PayoutClaimBundle> {
+    return this.claim({
+      ...payoutClaimParamsFromRow(row, options.receiver),
+      requestOptions: options.requestOptions,
+    });
+  }
+
+  /**
+   * Build the unsigned transaction to claim a funded batch-payout leaf — see
+   * `buildPayoutClaimTransaction`. Resolves the router (and the Merkle/Escrow payout contract) from
+   * platform settings when a `chain` is given and they aren't passed explicitly. Returns a
+   * `TransactionBundle` whose `.send(signer)` broadcasts the claim; funds go to `receiver`.
+   */
+  async claim(
+    params: Omit<BuildPayoutClaimTransactionParams, 'routerAddress'> & {
+      /** UniversalDexRouter address; resolved from `chain` settings when omitted. */
+      routerAddress?: string;
+      chain?: string;
+      requestOptions?: RequestOptions;
+    },
+  ): Promise<PayoutClaimBundle> {
+    const { chain, requestOptions, ...rest } = params;
+    let routerAddress = rest.routerAddress;
+    let merkleBatchPayout = rest.merkleBatchPayout;
+    let escrowBatchPayout = rest.escrowBatchPayout;
+    const isEscrow =
+      rest.type === 'Escrow' ||
+      rest.type === 'Pool' ||
+      Boolean(escrowBatchPayout);
+
+    if ((!routerAddress || (isEscrow ? !escrowBatchPayout : !merkleBatchPayout)) && chain) {
+      const contracts = await this.resolveFundingContracts(chain, requestOptions);
+      if (contracts) {
+        routerAddress = routerAddress || contracts.router;
+        if (isEscrow) {
+          escrowBatchPayout = escrowBatchPayout || contracts.escrowBatchPayout;
+        } else {
+          merkleBatchPayout = merkleBatchPayout || contracts.merkleBatchPayout;
+        }
+      }
+    }
+
+    if (!routerAddress) {
+      throw new Error(
+        'routerAddress is required and could not be resolved from settings for this chain',
+      );
+    }
+
+    return buildPayoutClaimTransaction({
+      ...rest,
+      routerAddress,
+      merkleBatchPayout,
+      escrowBatchPayout,
+    });
+  }
+
+  /**
+   * Integrity snapshot over a payment array — see `computePayoutSnapshotHash`. The single
+   * implementation; `PayoutIntent.snapshotHash()` delegates here for its own payments.
+   */
+  snapshotHash(payments: readonly PayoutPayment[] | undefined): HexString {
+    return computePayoutSnapshotHash(payments);
   }
 
   async authorizeSigningKey(
@@ -1773,6 +2525,7 @@ export class PviumPayoutService {
     const mapped = mapPayoutType(input.type);
     const escrowBatchId = resolvePayoutId(input.escrowBatch);
     const metadata = buildPayoutMetadata(input);
+    const payments = resolveCreatePaymentReceivers(input.payments, input.chain);
     const tokenFallback = String(
       normalizeTokenAddress(metadata.payoutToken) ||
         normalizeTokenAddress(metadata.payoutCurrency) ||
@@ -1798,7 +2551,7 @@ export class PviumPayoutService {
         escrowBatch: escrowBatchId,
         payments: normalizePaymentsForCreate(
           input.chain,
-          input.payments,
+          payments,
           tokenFallback,
           decimalsFallback,
           input.payoutCurrency ? tokenFallback : undefined,
@@ -1849,9 +2602,13 @@ export class PviumPayoutService {
       typeof metadata.payoutCurrencyDecimals === 'number'
         ? metadata.payoutCurrencyDecimals
         : resolvePayoutCurrencyByToken(input.chain, tokenFallback)?.decimals;
+    const resolvedInputPayments = resolveCreatePaymentReceivers(
+      input.payments,
+      input.chain,
+    );
     const payments = normalizePaymentsForCreate(
       input.chain,
-      input.payments,
+      resolvedInputPayments,
       tokenFallback,
       decimalsFallback,
       input.payoutCurrency ? tokenFallback : undefined,
@@ -1906,6 +2663,18 @@ export class PviumPayoutService {
     const created = await this.parse<PayoutApiResponse<PayoutRecord>>(response);
     const identifier = created.data.merkleRoot || finalized.merkleRoot;
 
+    let fundingTransaction: FundingTransactionBundle | undefined;
+    if (finalized.fundingTxParams) {
+      try {
+        fundingTransaction = await this.createFundingTransaction({
+          ...finalized.fundingTxParams,
+          requestOptions,
+        });
+      } catch {
+        fundingTransaction = undefined;
+      }
+    }
+
     return this.wrapFinalizationResponse({
       meta: created.meta,
       data: {
@@ -1913,9 +2682,12 @@ export class PviumPayoutService {
         fundingUrl: identifier
           ? `${this.consentHost}/batch/${identifier}`
           : undefined,
+        fundingTransaction,
         batchDataHash: finalized.batchDataHash,
         batchHash: finalized.batchHash,
         merkleRoot: finalized.merkleRoot,
+        proofs: finalized.proofs,
+        escrowClaim: finalized.escrowClaim,
       },
     });
   }
@@ -2282,6 +3054,9 @@ export class PviumPayoutService {
     batchHash: HexString;
     merkleRoot: HexString;
     fundingToken: string;
+    proofs: Array<{ receiver: string; proof: string[] }>;
+    escrowClaim?: PayoutEscrowClaimData;
+    fundingTxParams?: BuildPayoutFundingTransactionParams & { chain?: string };
   }> {
     const payoutId = payout.id;
     const timestamp = options.timestamp || Math.floor(Date.now() / 1000);
@@ -2345,22 +3120,29 @@ export class PviumPayoutService {
       ),
     ) as HexString;
 
+    const proofs = merkle.proofs.map((proof) => ({
+      receiver: proof.receiver,
+      proof: proof.proof,
+    }));
     const updatePayload: Record<string, unknown> = {
       signer: signerAddress,
       batchSignature: `${timestamp}:${signerAddress}:${backendSignature.signature}`,
       batchHash,
       merkleRoot,
       batchDataHash,
-      proofs: merkle.proofs.map((proof) => ({
-        receiver: proof.receiver,
-        proof: proof.proof,
-      })),
+      proofs,
       gracePeriod,
       disapprovalDeadline,
     };
 
+    let fundingTxParams:
+      | (BuildPayoutFundingTransactionParams & { chain?: string })
+      | undefined;
+    let escrowClaim: PayoutEscrowClaimData | undefined;
+
     if (!chain.toLowerCase().includes('solana')) {
       let fundingDigest = batchDataHash;
+      let escrowBatchHash: HexString | undefined;
       const linkedEscrow =
         options.escrowBatch ||
         payout.escrowBatch ||
@@ -2380,16 +3162,48 @@ export class PviumPayoutService {
           );
         }
 
+        escrowBatchHash = escrowPayout.batchHash as HexString;
         fundingDigest = computeEscrowScheduledFundingDigest({
-          escrowBatchHash: escrowPayout.batchHash as HexString,
+          escrowBatchHash,
           merkleRoot,
         });
       }
 
-      updatePayload.fundingSignature = await signFundingDigest(
-        signer,
-        fundingDigest,
-      );
+      const fundingSignature = await signFundingDigest(signer, fundingDigest);
+      updatePayload.fundingSignature = fundingSignature;
+
+      if (escrowBatchHash) {
+        escrowClaim = buildEscrowClaimData({
+          escrowBatchHash,
+          scheduledBatchHash: batchHash,
+          merkleRoot,
+          signerAddress,
+          rootSignature: fundingSignature,
+        });
+      }
+
+      if (!linkedEscrow) {
+        try {
+          fundingTxParams = {
+            payoutType: 'Scheduled',
+            chain,
+            chainId,
+            routerAddress: '',
+            fundingToken,
+            fundingAmount: sumPaymentBaseUnits(payments),
+            externalBatchId: getPayoutIdBytes32(payoutId),
+            timestamp,
+            signer: signerAddress,
+            withdrawalWallet: signerAddress,
+            merkleRoot,
+            gracePeriod,
+            disapprovalDeadline,
+            signature: fundingSignature,
+          };
+        } catch {
+          fundingTxParams = undefined;
+        }
+      }
     }
 
     return {
@@ -2398,6 +3212,9 @@ export class PviumPayoutService {
       batchHash,
       merkleRoot,
       fundingToken,
+      proofs,
+      escrowClaim,
+      fundingTxParams,
     };
   }
 
@@ -2427,6 +3244,12 @@ export class PviumPayoutService {
     let batchDataHash: HexString;
     let batchHash: HexString | undefined;
     let merkleRoot: HexString | undefined;
+    let proofs: Array<{ receiver: string; proof: string[] }> | undefined;
+    let escrowClaim: PayoutEscrowClaimData | undefined;
+    // Collected per payout type, then used after the PATCH to build the signable funding tx.
+    let fundingTxParams:
+      | (BuildPayoutFundingTransactionParams & { chain?: string })
+      | undefined;
 
     if (payout.paymentType === 'Scheduled' || payout.isCommitment) {
       const chainId = resolvePayoutChainId(
@@ -2489,15 +3312,17 @@ export class PviumPayoutService {
       updatePayload.batchHash = batchHash;
       updatePayload.merkleRoot = merkleRoot;
       updatePayload.batchDataHash = batchDataHash;
-      updatePayload.proofs = merkle.proofs.map((proof) => ({
+      proofs = merkle.proofs.map((proof) => ({
         receiver: proof.receiver,
         proof: proof.proof,
       }));
+      updatePayload.proofs = proofs;
       updatePayload.gracePeriod = gracePeriod;
       updatePayload.disapprovalDeadline = disapprovalDeadline;
 
       if (!chain.toLowerCase().includes('solana')) {
         let fundingDigest = batchDataHash;
+        let escrowBatchHash: HexString | undefined;
 
         const linkedEscrow =
           options.escrowBatch ||
@@ -2518,16 +3343,52 @@ export class PviumPayoutService {
             );
           }
 
+          escrowBatchHash = escrowPayout.batchHash as HexString;
           fundingDigest = computeEscrowScheduledFundingDigest({
-            escrowBatchHash: escrowPayout.batchHash as HexString,
+            escrowBatchHash,
             merkleRoot,
           });
         }
 
-        updatePayload.fundingSignature = await signFundingDigest(
-          signer,
-          fundingDigest,
-        );
+        const fundingSignature = await signFundingDigest(signer, fundingDigest);
+        updatePayload.fundingSignature = fundingSignature;
+
+        // When the batch is funded through a linked pool, finalize already produced the escrow
+        // claim's root signature — surface the full claim payload so a funder can claim-on-behalf.
+        if (escrowBatchHash) {
+          escrowClaim = buildEscrowClaimData({
+            escrowBatchHash,
+            scheduledBatchHash: batchHash as HexString,
+            merkleRoot,
+            signerAddress,
+            rootSignature: fundingSignature,
+          });
+        }
+
+        // Direct ERC-20 funding of a merkle batch. A linked escrow pool funds the batch through a
+        // different path, so leave the funding tx unbuilt (URL-only) in that case.
+        if (!linkedEscrow) {
+          try {
+            fundingTxParams = {
+              payoutType: 'Scheduled',
+              chain,
+              chainId,
+              routerAddress: '',
+              fundingToken,
+              fundingAmount: sumPaymentBaseUnits(payments),
+              externalBatchId: getPayoutIdBytes32(payoutId),
+              timestamp,
+              signer: signerAddress,
+              withdrawalWallet: signerAddress,
+              merkleRoot,
+              gracePeriod,
+              disapprovalDeadline,
+              signature: fundingSignature,
+            };
+          } catch {
+            fundingTxParams = undefined;
+          }
+        }
       }
     } else if (IsPoolPayoutType(payout.paymentType)) {
       const chainId = resolvePayoutChainId(
@@ -2577,18 +3438,41 @@ export class PviumPayoutService {
         withdrawalWallet: signerAddress,
       });
 
-      updatePayload.signer = signerAddress;
-      updatePayload.batchSignature = `${timestamp}:${signerAddress}:${signature.signature}`;
-      updatePayload.fundingSignature = `${timestamp}:${signerAddress}:${await signFundingDigest(
+      const escrowFundingSignature = await signFundingDigest(
         signer,
         escrowFundingDigest,
-      )}`;
+      );
+
+      updatePayload.signer = signerAddress;
+      updatePayload.batchSignature = `${timestamp}:${signerAddress}:${signature.signature}`;
+      updatePayload.fundingSignature = `${timestamp}:${signerAddress}:${escrowFundingSignature}`;
       updatePayload.batchHash = escrowBatchHash;
       updatePayload.batchDataHash = batchDataHash;
       updatePayload.metadata = {
         ...(payout.metadata || {}),
         lockDuration,
       };
+
+      if (!chain.toLowerCase().includes('solana')) {
+        try {
+          fundingTxParams = {
+            payoutType: payout.paymentType as PayoutFundingType,
+            chain,
+            chainId,
+            routerAddress: '',
+            fundingToken,
+            fundingAmount: sumPaymentBaseUnits(payments),
+            externalBatchId: getPayoutIdBytes32(payoutId),
+            timestamp,
+            signer: signerAddress,
+            withdrawalWallet: signerAddress,
+            lockDuration,
+            signature: escrowFundingSignature,
+          };
+        } catch {
+          fundingTxParams = undefined;
+        }
+      }
     } else {
       const nonce = payout.nonce || options.timestamp?.toString();
       if (!nonce) {
@@ -2607,6 +3491,36 @@ export class PviumPayoutService {
       updatePayload.signer = signerAddress;
       updatePayload.batchSignature = `${timestamp}:${signerAddress}:${signature.signature}`;
       updatePayload.batchDataHash = batchDataHash;
+
+      if (!chain.toLowerCase().includes('solana')) {
+        try {
+          let instantChainId: number | undefined;
+          try {
+            instantChainId = resolvePayoutChainId(chain, options.chainId);
+          } catch {
+            instantChainId = options.chainId;
+          }
+          fundingTxParams = {
+            payoutType: 'Instant',
+            chain,
+            chainId: instantChainId,
+            routerAddress: '',
+            // Instant funding (batchPay) distributes directly; no separate payout contract or
+            // funding token is needed — the token is taken from the payouts themselves.
+            fundingToken: normalizeHexAddress(
+              buildInstantFundingPayouts(payments)[0].token as string,
+            ),
+            fundingAmount: 0n,
+            instant: {
+              payouts: buildInstantFundingPayouts(payments),
+              salt: normalizeInstantNonce(nonce),
+              batchHash: batchDataHash,
+            },
+          };
+        } catch {
+          fundingTxParams = undefined;
+        }
+      }
     }
 
     if (options.redirectUri) {
@@ -2627,6 +3541,20 @@ export class PviumPayoutService {
         ? finalizedPayout.merkleRoot || merkleRoot
         : finalizedPayout.batchDataHash || batchDataHash;
 
+    // Build the signable funding tx alongside the URL so the developer can automate funding.
+    // Best-effort: needs the chain's contract addresses from settings — URL-only if unavailable.
+    let fundingTransaction: FundingTransactionBundle | undefined;
+    if (fundingTxParams) {
+      try {
+        fundingTransaction = await this.createFundingTransaction({
+          ...fundingTxParams,
+          requestOptions,
+        });
+      } catch {
+        fundingTransaction = undefined;
+      }
+    }
+
     return this.wrapFinalizationResponse({
       meta: finalized.meta,
       data: {
@@ -2634,9 +3562,12 @@ export class PviumPayoutService {
         fundingUrl: identifier
           ? `${this.consentHost}/batch/${identifier}`
           : undefined,
+        fundingTransaction,
         batchDataHash,
         batchHash,
         merkleRoot,
+        proofs,
+        escrowClaim,
       },
     });
   }
