@@ -1,9 +1,11 @@
 import {
   AbiCoder,
   Interface,
+  TypedDataEncoder,
   getAddress,
   getBytes,
   hexlify,
+  keccak256,
   zeroPadValue,
 } from 'ethers';
 import {
@@ -14,6 +16,13 @@ import {
 } from '@pvium/p2id-core';
 import { PviumHttpClient, PviumSdkConfig } from './client';
 import { RequestOptions } from './types';
+import {
+  CreateP2idConstraintInput,
+  P2idComplianceConstraint,
+  P2idConstraintApiResponse,
+  P2idConstraintsPage,
+  P2idConstraintsQuery,
+} from './p2id-constraints';
 import {
   P2idApiResponse,
   P2idSubscription,
@@ -42,6 +51,13 @@ import {
   serializeArgs,
   toBigInt,
 } from './funding';
+import {
+  BuildP2idSolanaFundingTransactionParams,
+  P2idSolanaChain,
+  P2idSolanaFundingBundle,
+  buildP2idSolanaFundingTransaction,
+  isSolanaChain,
+} from './p2id-solana';
 
 /**
  * P2ID vault factory `fund`/`fundWith`. `fund` uses the factory's default verifier (the common
@@ -94,6 +110,12 @@ export const DEFAULT_P2ID_REFUND_WINDOW_SECONDS = 7 * 24 * 60 * 60;
 export function buildP2idFundingTransaction(
   params: BuildP2idFundingTransactionParams,
 ): FundingTransactionBundle {
+  if (isSolanaChain(params.chain)) {
+    throw new Error(
+      `buildP2idFundingTransaction builds EVM transactions; for ${params.chain} use ` +
+        'buildP2idSolanaFundingTransaction (or sdk.p2id.fundIdentity, which routes on `chain`)',
+    );
+  }
   const environment =
     params.environment ??
     (params.chain ? p2idEnvironmentForChain(params.chain) : 'production');
@@ -178,6 +200,7 @@ export const P2ID_VAULT_CLAIM_ABI = [
   'function sweep(address verifier,address token,uint256 depositCountLimit) returns (uint256 amount,uint256 consumed)',
   'function sweepUntracked(address token) returns (uint256 amount)',
   'function refreshProofAndSweep(address verifier,bytes proof,address token,uint256 depositCountLimit) returns (uint256 amount,uint256 consumed)',
+  'function sweepBucket(address verifier,(bytes32 commitment,bytes signature) constraint,address token,bytes proof,uint256 depositCountLimit) returns (uint256 amount,uint256 consumed)',
   'function executeWithAttestation(bytes action,(uint256 nonce,uint256 deadline,bytes signature) attestation) returns (bytes)',
 ] as const;
 
@@ -239,6 +262,172 @@ export function encodeVaultProof(attestation: {
 /** A proof for a claim: either the already-encoded vault `bytes proof`, or an attestation to encode. */
 export type P2idClaimProof = HexString | P2idAttestation;
 
+// ---- Constraints (PviumVerifier) ------------------------------------------
+//
+// A payer can gate a P2ID deposit behind a constraint: the vault's bucket is keyed by
+// (verifier, constraint, token), and a constrained bucket is claimed with `sweepBucket`, which the
+// verifier releases only once it sees a registered constraint signer's signature over the commitment.
+// The commitment is opaque to the chain. Pvium builds it as a screening commitment:
+//   commitment = keccak256(abi.encode(policyHash, identityHash, salt))
+// where `policyHash` names a policy (e.g. keccak of "kyc:aml:tax") and `salt` makes each commitment
+// unique. At claim time `constraint.signature` is a raw 65-byte EIP-712 signature over
+// `Constraint(bytes32 commitment)` in the verifier's domain (name "PviumVerifier", version "1", the
+// chain id, the verifier address), produced by an address the verifier owner has registered as a
+// constraint signer (`isConstraintSigner`). See PviumVerifier.sol (the deployed verifier).
+
+/** EIP-712 domain name/version of the verifier that signs constraint commitments. */
+export const P2ID_VERIFIER_EIP712_NAME = 'PviumVerifier';
+export const P2ID_VERIFIER_EIP712_VERSION = '1';
+
+/** The on-chain `Constraint` struct passed to `sweepBucket` — the funded commitment plus its signer authorization. */
+export interface P2idConstraint {
+  /** The 32-byte commitment the deposit was funded with. */
+  commitment: HexString;
+  /** A raw 65-byte EIP-712 signature over `Constraint(commitment)` by a registered constraint signer. */
+  signature: HexString;
+}
+
+/** A signer for the constraint authorization: an ethers-style EIP-712 signer, or a raw digest signer. */
+export type P2idConstraintSigner =
+  | {
+      signTypedData: (
+        domain: Record<string, unknown>,
+        types: Record<string, unknown>,
+        value: Record<string, unknown>,
+      ) => Promise<string>;
+      getAddress?: () => Promise<string> | string;
+    }
+  | ((digest: HexString) => Promise<string> | string);
+
+/** Resolve the payee identity hash a commitment binds to, from an explicit hash or identity type+value. */
+function resolveConstraintIdentityHash(input: {
+  identityHash?: HexString;
+  identityType?: string;
+  identityValue?: string;
+}): HexString {
+  if (input.identityHash) return input.identityHash;
+  if (input.identityType && input.identityValue) {
+    return p2idIdentityHash(
+      resolveIdentityType(input.identityType as never),
+      String(input.identityValue).replace(/^@/, ''),
+    ) as HexString;
+  }
+  throw new Error(
+    'A constraint needs the payee identity — pass identityHash, or identityType + identityValue',
+  );
+}
+
+/**
+ * Compute the screening commitment a payer funds a constrained deposit with:
+ * `keccak256(abi.encode(policyHash, identityHash, salt))` — byte-identical to
+ * `PviumVerifier.screeningCommitment`. Pass the result as `fundIdentity({ constraint })`; the same
+ * `policyHash`/`salt` (and payee identity) must be used to rebuild it at claim time.
+ */
+export function p2idConstraintCommitment(input: {
+  policyHash: HexString;
+  salt: HexString;
+  identityHash?: HexString;
+  identityType?: string;
+  identityValue?: string;
+}): HexString {
+  const identityHash = resolveConstraintIdentityHash(input);
+  return keccak256(
+    AbiCoder.defaultAbiCoder().encode(
+      ['bytes32', 'bytes32', 'bytes32'],
+      [input.policyHash, identityHash, input.salt],
+    ),
+  ) as HexString;
+}
+
+/** The EIP-712 digest a constraint signer signs for a commitment (`PviumVerifier.constraintDigest`). */
+export function p2idConstraintDigest(input: {
+  verifier: string;
+  chainId: number;
+  commitment: HexString;
+}): HexString {
+  return TypedDataEncoder.hash(
+    {
+      name: P2ID_VERIFIER_EIP712_NAME,
+      version: P2ID_VERIFIER_EIP712_VERSION,
+      chainId: input.chainId,
+      verifyingContract: getAddress(input.verifier),
+    },
+    { Constraint: [{ name: 'commitment', type: 'bytes32' }] },
+    { commitment: input.commitment },
+  ) as HexString;
+}
+
+/**
+ * Produce a `P2idConstraint` (commitment + authorization) for a constrained claim: sign the verifier's
+ * EIP-712 `Constraint(commitment)` digest with a **registered constraint signer** and return the raw
+ * 65-byte signature as `constraint.signature`. Pass the `commitment` directly, or `policyHash` + `salt`
+ * (+ the payee identity) to rebuild it — it must equal the commitment the deposit was funded with, and
+ * `signer` must be an address the verifier owner registered (`isConstraintSigner`), or `sweepBucket`
+ * reverts (`InvalidConstraintSigner` / `ConstraintsUnsupported`).
+ */
+export async function signP2idConstraint(input: {
+  /** The verifier that releases the bucket (its address is the EIP-712 verifying contract). */
+  verifier: string;
+  chainId: number;
+  /** A registered constraint signer. */
+  signer: P2idConstraintSigner;
+  /** The commitment to authorize; omit to rebuild it from `policyHash` + `salt` + identity. */
+  commitment?: HexString;
+  policyHash?: HexString;
+  salt?: HexString;
+  identityHash?: HexString;
+  identityType?: string;
+  identityValue?: string;
+}): Promise<P2idConstraint> {
+  let commitment = input.commitment;
+  if (!commitment) {
+    if (!input.policyHash || !input.salt) {
+      throw new Error(
+        'signP2idConstraint: pass `commitment`, or `policyHash` + `salt` (+ identity) to rebuild it',
+      );
+    }
+    commitment = p2idConstraintCommitment({
+      policyHash: input.policyHash,
+      salt: input.salt,
+      identityHash: input.identityHash,
+      identityType: input.identityType,
+      identityValue: input.identityValue,
+    });
+  }
+
+  const domain = {
+    name: P2ID_VERIFIER_EIP712_NAME,
+    version: P2ID_VERIFIER_EIP712_VERSION,
+    chainId: input.chainId,
+    verifyingContract: getAddress(input.verifier),
+  };
+  const types = { Constraint: [{ name: 'commitment', type: 'bytes32' }] };
+  const value = { commitment };
+
+  let signature: string;
+  if (typeof input.signer === 'function') {
+    const digest = TypedDataEncoder.hash(domain, types, value) as HexString;
+    signature = await input.signer(digest);
+  } else {
+    signature = await input.signer.signTypedData(domain, types, value);
+  }
+
+  return { commitment, signature: signature as HexString };
+}
+
+/** Normalize a claim constraint: drop a zero/absent commitment, require a signature when present. */
+function normalizeClaimConstraint(
+  c?: P2idConstraint,
+): P2idConstraint | undefined {
+  if (!c || !c.commitment || c.commitment === ZERO_BYTES32) return undefined;
+  if (!c.signature || c.signature === '0x') {
+    throw new Error(
+      'A constrained claim needs the constraint signature — build it with signP2idConstraint',
+    );
+  }
+  return c;
+}
+
 export interface BuildP2idClaimTransactionParams {
   /** Identity to claim for (needed to derive the vault/`deploy`, unless `vaultAddress` is given). */
   identityType?: string;
@@ -254,8 +443,12 @@ export interface BuildP2idClaimTransactionParams {
   chainId?: number;
   /** Override the derived factory address (for `deploy`). */
   factoryAddress?: string;
-  /** Must be zero/absent — constrained claims are not yet supported. */
-  constraint?: HexString;
+  /**
+   * For a constrained deposit: the commitment it was funded with plus its authorization — build it
+   * with `signP2idConstraint`. Claims via `sweepBucket` (needs a `proof`). Omit for an unconstrained
+   * claim.
+   */
+  constraint?: P2idConstraint;
   /** An identity proof → `refreshProofAndSweep`. Omit for a proof-less `sweep`. */
   proof?: P2idClaimProof;
   /** Claim bare-transfer (untracked) funds via `sweepUntracked` (proof-less). */
@@ -346,12 +539,19 @@ function makeClaimBundle(
 export function buildP2idClaimTransaction(
   params: BuildP2idClaimTransactionParams,
 ): P2idClaimBundle {
+  if (isSolanaChain(params.chain)) {
+    throw new Error(
+      'P2ID claims on Solana are not supported by the SDK yet — only funding is ' +
+        '(sdk.p2id.fundIdentity with a solana chain)',
+    );
+  }
   const environment =
     params.environment ??
     (params.chain ? p2idEnvironmentForChain(params.chain) : 'production');
 
-  if (params.constraint && params.constraint !== ZERO_BYTES32) {
-    throw new Error('Constrained P2ID claims are not yet supported');
+  const constraint = normalizeClaimConstraint(params.constraint);
+  if (constraint && params.proof === undefined) {
+    throw new Error('A constrained claim needs a `proof` (it sweeps via sweepBucket)');
   }
 
   const hasIdentity = Boolean(params.identityType && params.identityValue);
@@ -397,13 +597,15 @@ export function buildP2idClaimTransaction(
       typeof params.proof === 'string'
         ? params.proof
         : encodeVaultProof(params.proof);
+    // Constrained deposits sweep from their (verifier, constraint, token) bucket via `sweepBucket`;
+    // unconstrained deposits use `refreshProofAndSweep`. Either inner call is wrapped identically for
+    // alpha circuits (the backend attests over its exact calldata).
+    const innerFn = constraint ? 'sweepBucket' : 'refreshProofAndSweep';
+    const innerArgs = constraint
+      ? [verifier, [constraint.commitment, constraint.signature], token, proofBytes, depositCountLimit]
+      : [verifier, proofBytes, token, depositCountLimit];
     if (params.alphaAttestation) {
-      const action = vaultClaimInterface.encodeFunctionData('refreshProofAndSweep', [
-        verifier,
-        proofBytes,
-        token,
-        depositCountLimit,
-      ]) as HexString;
+      const action = vaultClaimInterface.encodeFunctionData(innerFn, innerArgs) as HexString;
       claim = asCall('executeWithAttestation', [
         action,
         {
@@ -413,7 +615,7 @@ export function buildP2idClaimTransaction(
         },
       ]);
     } else {
-      claim = asCall('refreshProofAndSweep', [verifier, proofBytes, token, depositCountLimit]);
+      claim = asCall(innerFn, innerArgs);
     }
   } else if (params.untrackedOnly) {
     claim = asCall('sweepUntracked', [token]);
@@ -537,6 +739,64 @@ export class PviumP2idService {
     return this.http.parseResponseBody(response);
   }
 
+  /**
+   * Create a compliance constraint for a payee: the policy they must satisfy before a constrained
+   * deposit is released. Returns the `commitment` to fund with
+   * (`fundIdentity({ ..., constraint: commitment })`), the `share` parameters to hand the payee,
+   * and the unsigned `signing` messages per chain. Omit `policy` to require everything (KYC
+   * identity, AML / sanctions / PEP screening, a tax form for the payee's jurisdiction).
+   *
+   * ```ts
+   * const { data } = await pvium.p2id.newConstraint({
+   *   identityType: 'email', identityValue: 'ada@example.com',
+   *   policy: { identity: { residenceCountry: 'NG' }, backgroundCheck: true, taxForms: ['w8ben'] },
+   * });
+   * await pvium.p2id.fundIdentity({ ..., constraint: data.commitment }).send(funder);
+   * ```
+   */
+  async newConstraint(
+    input: CreateP2idConstraintInput,
+    options?: RequestOptions,
+  ): Promise<P2idConstraintApiResponse<P2idComplianceConstraint>> {
+    const response = await this.http.request({
+      method: 'POST',
+      path: '/v1/p2id/constraints',
+      body: input,
+      options,
+    });
+    return this.http.parseResponseBody(response);
+  }
+
+  /** Constraints created with this API key (or by its app), newest first. */
+  async listConstraints(
+    query: P2idConstraintsQuery = {},
+    options?: RequestOptions,
+  ): Promise<P2idConstraintApiResponse<P2idConstraintsPage>> {
+    const response = await this.http.request({
+      method: 'GET',
+      path: '/v1/p2id/constraints',
+      query: { ...query },
+      options,
+    });
+    return this.http.parseResponseBody(response);
+  }
+
+  /**
+   * One constraint by its commitment, with the requirement statuses. The policy, salt, share
+   * parameters, release signatures and signing messages are included for the creator only.
+   */
+  async getConstraint(
+    commitment: string,
+    options?: RequestOptions,
+  ): Promise<P2idConstraintApiResponse<P2idComplianceConstraint>> {
+    const response = await this.http.request({
+      method: 'GET',
+      path: `/v1/p2id/constraints/${encodeURIComponent(commitment)}`,
+      options,
+    });
+    return this.http.parseResponseBody(response);
+  }
+
   /** Page through the payments referenced by a p2id.identity.swept event. */
   async getClaimPayments(
     claimId: string,
@@ -579,16 +839,42 @@ export class PviumP2idService {
    * // (b) let the SDK drive it with your signer (an ethers Wallet, or a (tx) => hash fn):
    * const { approveHash, hash } = await plan.send(wallet);
    * ```
+   *
+   * With `chain: 'solana'` or `'solana-testnet'` the same call builds the Solana funding
+   * instruction instead (vault = the identity's PDA; `token` is the SPL mint, omitted for native
+   * SOL; `funder` is required) and returns a `P2idSolanaFundingBundle` whose `send` takes a
+   * Solana sender — see `./p2id-solana`.
    */
+  fundIdentity(
+    params: Omit<BuildP2idSolanaFundingTransactionParams, 'chain' | 'environment'> & {
+      chain: P2idSolanaChain;
+      environment?: 'production' | 'sandbox';
+    },
+  ): P2idSolanaFundingBundle;
   fundIdentity(
     params: Omit<BuildP2idFundingTransactionParams, 'environment'> & {
       environment?: 'production' | 'sandbox';
     },
-  ): FundingTransactionBundle {
+  ): FundingTransactionBundle;
+  fundIdentity(
+    params: (
+      | Omit<BuildP2idFundingTransactionParams, 'environment'>
+      | Omit<BuildP2idSolanaFundingTransactionParams, 'environment'>
+    ) & { environment?: 'production' | 'sandbox' },
+  ): FundingTransactionBundle | P2idSolanaFundingBundle {
     const environment =
       params.environment ??
       (params.chain ? undefined : this.defaultEnvironment);
-    return buildP2idFundingTransaction({ ...params, environment });
+    if (isSolanaChain(params.chain)) {
+      return buildP2idSolanaFundingTransaction({
+        ...(params as BuildP2idSolanaFundingTransactionParams),
+        environment,
+      });
+    }
+    return buildP2idFundingTransaction({
+      ...(params as BuildP2idFundingTransactionParams),
+      environment,
+    });
   }
 
   /**
@@ -651,6 +937,12 @@ export class PviumP2idService {
     },
     options?: RequestOptions,
   ): Promise<P2idClaimBundle> {
+    if (isSolanaChain(params.chain)) {
+      throw new Error(
+        'P2ID claims on Solana are not supported by the SDK yet — only funding is ' +
+          '(sdk.p2id.fundIdentity with a solana chain)',
+      );
+    }
     const environment =
       params.environment ??
       (params.chain ? p2idEnvironmentForChain(params.chain) : this.defaultEnvironment);
@@ -681,7 +973,8 @@ export class PviumP2idService {
     }
 
     // Alpha circuits require the claim to be wrapped in `executeWithAttestation` with a backend
-    // attestation over the exact `refreshProofAndSweep` calldata, bound to the submitting `caller`.
+    // attestation over the exact inner calldata (`refreshProofAndSweep`, or `sweepBucket` for a
+    // constrained deposit), bound to the submitting `caller`.
     let alphaAttestation = params.alphaAttestation;
     if (params.alpha && !alphaAttestation) {
       if (!params.caller) {
@@ -713,9 +1006,9 @@ export class PviumP2idService {
 
   /**
    * Request an alpha authorization from the backend for a claim whose circuit is still in alpha:
-   * `POST /proofs/alpha-attestation` over the exact `refreshProofAndSweep` calldata (`action`),
-   * bound to the vault and the submitting `caller`. Returns `{ nonce, deadline, signature }` to wrap
-   * in `executeWithAttestation`.
+   * `POST /proofs/alpha-attestation` over the exact claim calldata (`action` — `refreshProofAndSweep`
+   * or `sweepBucket`; the backend whitelists both), bound to the vault and the submitting `caller`.
+   * Returns `{ nonce, deadline, signature }` to wrap in `executeWithAttestation`.
    */
   async requestAlphaAttestation(
     params: {

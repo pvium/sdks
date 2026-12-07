@@ -64,6 +64,8 @@ export interface P2idPayment {
   fundingType: 'deposit' | 'transfer';
   depositId: string | null;
   ref: string | null;
+  /** The memo written into `ref` as zero-padded text (`toRef`), or null when the ref is zero or not text. */
+  refText: string | null;
   verifier: string | null;
   constraint: string | null;
   status: 'funded' | 'claimed' | 'canceled';

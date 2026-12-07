@@ -15,6 +15,7 @@ milestones, and reusable pools.
 - [Payment workflows](#payment-workflows)
 - [Payment workflow types](#payment-workflow-types)
 - [Funding payouts](#funding-payouts)
+- [Claiming a batch payout](#claiming-a-batch-payout)
 - [Managing payout intents](#managing-payout-intents)
 - [Recipients and compliance](#recipients-and-compliance)
 - [P2ID funding options](#p2id-funding-options)
@@ -58,9 +59,7 @@ that supports both, or wrap the calls in an async function.
 
 ## Quickstart: pay one recipient
 
-**Send with your signer.** `send` accepts an ethers-style
-signer (a connected `Wallet`/`Signer`) **or** a `(tx) => txHash` function. It sends `approve`
-(if needed) and waits for it to mine, then sends `call`:
+Build a P2ID deposit and send it with a connected ethers wallet:
 
 ```ts
 import { Wallet, JsonRpcProvider } from 'ethers';
@@ -79,62 +78,95 @@ const plan = pvium.p2id.fundIdentity({
 });
 
 const { hashes } = await plan.send(wallet);
-// `plan` is a TransactionBundle: plan.transactions is the ordered unsigned txs (feed them to a
-// Safe), and plan.send(signer) broadcasts them, returning { hashes } in order.
-// With an ethers signer, send() reads the current allowance and skips `approve` when it is
-// already sufficient. Pass { skipApprove: true } to force-skip, or { confirmations } to wait longer.
-// The factory emits `Funded`; the recipient claims later by proving the identity.
 ```
 
-Or hand it a custom signing/broadcast function instead of a signer:
+No API key or payout finalization is needed. Amounts are in base units:
+`5_000_000n` is 5 USDC with 6 decimals. The recipient claims separately using
+an identity proof.
 
-```ts
-await plan.send(async (tx) => {
-  // tx = { to, data, value: bigint, chainId? } — sign + broadcast however you like
-  const hash = await myWallet.send(tx);
-  return hash; // make this resolve only once mined, so `approve` lands before `call`
-});
-```
-
-No API key or payout finalization is needed for this direct P2ID deposit.
-The amount is in base units: `5_000_000n` is 5 USDC for a token with 6 decimals.
+`fundIdentity` returns a `TransactionBundle`. Use `send(wallet)` to broadcast,
+or take its unsigned `transactions` for your own wallet integration. See
+[transaction bundles](#transaction-bundles) for approval and signing behavior.
 
 ### Claim a P2ID identity
 
-The flip side of funding: sweep a funded identity's vault to the wallet its proof is bound to.
-`sdk.p2id.claim(...)` resolves the identity's zk proof from the backend and returns a
-`TransactionBundle` (`deploy?`, `claim`) with the same `.send()` as funding. Claiming is
-permissionless — anyone can submit the tx; the funds go to the proof-bound wallet regardless of who
-sends it (so a relayer or the payer can pay gas on the recipient's behalf).
+`p2id.claim` builds a bundle that sweeps a vault's funds for the selected token
+to the proof-bound wallet. Another wallet can submit the claim and pay gas.
 
 ```ts
 const bundle = await pvium.p2id.claim({
-  identityType: 'email',
-  identityValue: 'alice@example.com',
-  verifier: verifierAddress, // the deposit's verifier (its on-chain defaultVerifier)
-  token: usdcAddress,        // omit for the native coin
+  identityType: 'github',
+  identityValue: 'octocat',
+  verifier: verifierAddress, // verifier used by the deposit
+  token: usdcAddress, // omit for the native coin
   chain: 'base-testnet',
-  // vkHash,                 // match the verifier's circuit when resolving the proof
-  // alpha: true, caller,    // if the circuit is still in alpha (see below)
 });
 
-const { hashes } = await bundle.send(claimerWallet);
-// send() deploys the vault first only if it has no code yet (checked via the signer's provider),
-// then sweeps. Funds move to the wallet the proof is bound to.
+await bundle.send(wallet);
 ```
 
-Details:
-- **Proof.** If you don't pass `proof`, the SDK fetches it from the proofs API for the identity
-  (`resolveProof`). Pass `vkHash` to match the deposit's verifier circuit and `wallet` to scope to a
-  wallet the claimant holds. If no proof exists yet it throws — generate/await it, then retry. You can
-  also pass a `proof` (an attestation, or the already-encoded vault `bytes`) yourself.
-- **Deploy.** The vault must exist before its first claim. The bundle includes a `deploy` step;
-  `send()` runs it only when `getCode(vault)` is empty. Doing it manually, send `bundle.deploy` first
-  if the vault has no code, then `bundle.claim`.
-- **Alpha circuits.** While a circuit is in alpha on the factory, a plain claim reverts with
-  `AlphaAuthorizationRequired()`. Pass `alpha: true` and `caller` (the address that will submit the
-  tx); the SDK fetches a backend alpha attestation and wraps the claim in `executeWithAttestation`.
-- **Constrained deposits** (non-zero `constraint`) are not yet supported and are rejected.
+- **Proof:** if omitted, the SDK fetches an existing proof for the identity.
+  Use `vkHash` to select the verifier circuit and `wallet` to select the
+  proof-bound wallet. If no proof is available, the call throws. You can also
+  supply `proof` as an attestation or encoded vault bytes.
+- **Deployment:** the bundle includes a vault deployment step when the identity
+  is supplied. With a connected ethers signer, `send` skips it if the vault
+  already has code. Use `{ skipDeploy: true }` when you know it is deployed.
+- **Alpha circuits:** pass `alpha: true` and `caller` (the submitting address)
+  to request the backend authorization required by an alpha verifier.
+
+#### Constrained deposits
+
+A funder can gate a deposit behind a **constraint**: the deposit sits in its own
+`(verifier, constraint, token)` bucket and is released only when a *registered constraint signer*
+authorizes the commitment. Create the constraint through Pvium, fund with its commitment, and let
+Pvium clear the payee's requirements; the claim then sweeps the bucket.
+
+```ts
+// 1. Create the constraint: the policy the payee must satisfy. Pvium hashes it canonically
+//    (sha256 over sorted-key JSON) and derives the 32-byte commitment. Omit `policy` to require
+//    everything: KYC identity, AML / sanctions / PEP screening, and a tax form for the payee's
+//    jurisdiction.
+const { data: constraint } = await pvium.p2id.newConstraint({
+  identityType: 'email', identityValue: email,
+  policy: {
+    identity: { firstName: 'Ada', lastName: 'Okafor', residenceCountry: 'NG' }, // KYC'd, with conditions
+    backgroundCheck: true,          // AML + sanctions + PEP
+    taxForms: ['w8ben'],            // or `true` to pick by jurisdiction
+  },
+});
+
+// 2. Fund with the commitment and hand the payee `constraint.share` (the P2ID URI parameters).
+await pvium.p2id.fundIdentity({ identityType: 'email', identityValue: email, token, amount, chain, constraint: constraint.commitment }).send(funder);
+
+// 3. Follow the requirements. Pvium re-checks them as the payee completes KYC, screening and tax
+//    forms; `status` moves active → satisfied → released, and `releases` then holds the signer's
+//    release signature per chain.
+const { data: current } = await pvium.p2id.getConstraint(constraint.commitment);
+current.requirements; // { identity: { status: 'passed' }, backgroundCheck: { status: 'pending' }, ... }
+
+// 4. Claim once released: the release signature authorizes the sweep of the bucket.
+const release = current.releases?.find((r) => r.chainFamily === 'evm' && r.chain === chain);
+const bundle = await pvium.p2id.claim({
+  identityType: 'email', identityValue: email,
+  verifier: verifierAddress, token, chain,
+  constraint: { commitment: constraint.commitment, signature: release.signature },
+  alpha: true, caller: submitter.address, // if the circuit is in alpha
+});
+await bundle.send(submitter);
+```
+
+- `pvium.p2id.listConstraints({ page, perPage })` pages through the constraints your app created.
+- A commitment funds **one** deposit per funder: the vault rejects a second `fund` with the same
+  constraint from the same address (`ConstraintUsed`). Create a constraint per deposit; the salt
+  keeps each commitment unique and a payee already cleared passes the new one immediately.
+- The policy, salt, `share` parameters, `releases` and the unsigned `signing` messages are returned
+  to the creator only; anyone else reading a constraint sees the requirement kinds and statuses.
+- Running your own registered constraint signer instead? `signP2idConstraint` signs
+  `Constraint(bytes32 commitment)` in the verifier's EIP-712 domain with an ethers signer or a raw
+  `(digest) => signature` function; pass the commitment from `newConstraint`. The signer must be
+  registered on the verifier (`isConstraintSigner`), otherwise the claim reverts
+  `InvalidConstraintSigner`. A constrained claim always needs a `proof`.
 
 ## Payment workflows
 
@@ -156,7 +188,7 @@ const pvium = PviumSdk.init({
 Choose from four payment workflows:
 
 - **[Instant](#instant-payouts):** pay multiple recipients in one transaction.
-- **[Scheduled](#scheduled-payouts):** make payments available to recipients at specified times. They claim when payment is due
+- **[Scheduled](#scheduled-payouts):** make payments available to recipients at specified times. They claim when payment is due.
 - **[Milestone](#milestone-payouts):** commit funds to stages of a project and pay recipients as milestones are approved.
 - **[Dynamic Pool](#dynamic-pool-payouts):** fund a reusable pool, then add recipients and payments over time.
 
@@ -196,7 +228,7 @@ const payoutIntent = await pvium.payout.create({
   ],
 });
 
-// finalize returns { fundingUrl, fundingTransaction, ... } — fund via either.
+// Fund using the returned URL or transaction bundle.
 const { fundingUrl, fundingTransaction } = await payoutIntent.finalize(
   process.env.PVIUM_SIGNER_PRIVATE_KEY!,
 );
@@ -239,7 +271,7 @@ const finalized = await payoutIntent.finalize(
 );
 
 console.log(finalized.fundingUrl); // hosted payer page
-console.log(finalized.fundingTransaction); // a TransactionBundle — await finalized.fundingTransaction.send(wallet)
+// Or: await finalized.fundingTransaction?.send(wallet);
 ```
 
 ### Milestone Payouts
@@ -353,120 +385,111 @@ await fundedDynamicPool.addPayments({
 
 ## Funding payouts
 
-`finalize` (and `createFinalized`) resolve to a `PayoutFinalization` object that carries
-two ways to fund the same batch:
+`finalize` and `createFinalized` return a `PayoutFinalization` with:
 
-- **`fundingUrl`** — a hosted payer-facing page. Open it; the payer funds with their
-  own wallet. No chain plumbing on your side.
-- **`fundingTransaction`** — the same funding, as a **`TransactionBundle`** you sign and broadcast
-  yourself. The automatable path. Present on EVM chains when the funding contracts resolve for the
-  chain; otherwise `undefined` (fall back to the URL).
-
-A `TransactionBundle` has `transactions` (the ordered unsigned txs — feed them straight into a
-Safe/multisig) and `send(signer, options?)` which broadcasts them and returns `{ hashes }`. Use an
-ethers wallet connected to the payout's chain:
+- `fundingUrl`: a hosted page where the payer can fund with their wallet.
+- `fundingTransaction`: a transaction bundle for funding with your own signer.
+  Available on EVM chains when funding contracts can be resolved; otherwise
+  `undefined`.
 
 ```ts
-// After finalizing a payout, as shown in the Scheduled Payouts example above.
-console.log(finalized.fundingUrl); // string (manual)
+const finalized = await payoutIntent.finalize(
+  process.env.PVIUM_SIGNER_PRIVATE_KEY!,
+);
 
-const bundle = finalized.fundingTransaction; // TransactionBundle | undefined (automatable)
-if (bundle) {
-  // (a) let the SDK broadcast it with your signer (approve first if needed, then the funding call):
-  const { hashes } = await bundle.send(wallet, { confirmations: 1 });
-
-  // (b) or send the raw transactions yourself / hand them to a Safe:
-  // for (const tx of bundle.transactions) await wallet.sendTransaction({ to: tx.to, data: tx.data, value: BigInt(tx.value) });
+if (finalized.fundingTransaction) {
+  await finalized.fundingTransaction.send(wallet);
+} else {
+  console.log(finalized.fundingUrl);
 }
 ```
 
-## Claiming a batch payout
+### Transaction bundles
 
-A payee claims their leaf from a funded batch — `claimMerkleBatchPayment` (Scheduled) or
-`claimEscrowPayment` (Pool/Escrow), both through the UniversalDexRouter. `payout.claim(...)` returns
-a `TransactionBundle` with `.send()`, like funding. Claiming is **permissionless** — anyone can
-submit the tx; the funds go to the leaf `receiver` regardless of who sends it (so a relayer can pay
-gas for the payee), and it carries no value.
+Funding and claim methods return unsigned `transactions` and a
+`send(sender, options?)` helper. `send` returns `{ hashes }` in submission order.
+Use a wallet connected to the payment's chain.
 
-### From a claims row (payee self-serve)
+With a connected ethers signer, `send` waits for each transaction to mine before
+sending the next. Funding bundles check the token allowance and skip approval
+when sufficient; `{ skipApprove: true }` skips it explicitly. Set
+`{ confirmations: 2 }` to wait for two confirmations per transaction.
 
-A signed-in payee doesn't assemble any of this by hand. `listClaims()` returns their claimable rows
-with everything a claim needs (batch id, leaf, merkle proof, and for escrow the nested `scheduledBatch`
-with the root signature + signer authorization); `claimFromRow(row)` maps a row straight to a bundle:
+You can also pass a custom sender:
 
 ```ts
-const { data: rows } = await pvium.payout.listClaims({ claimStatus: 'unclaimed' });
-
-const bundle = await pvium.payout.claimFromRow(rows[0]);
-// Many payments in one row? Pass the one to claim:
-//   await pvium.payout.claimFromRow(row, { receiver: payeeAddress });
-
-const { hashes } = await bundle.send(payeeWallet);
+await bundle.send(async (tx) => {
+  const response = await wallet.sendTransaction(tx);
+  await response.wait();
+  return response.hash;
+});
 ```
 
-`claimFromRow` picks Scheduled vs Escrow from the row, converts the decimal leaf amount to base units
-exactly as the backend hashed it, and resolves the router/contract from the chain. Use the pure
-`payoutClaimParamsFromRow(row, receiver?)` if you want the `claim(...)` params without sending.
+If your sender returns only a hash, it must wait for mining before resolving
+so dependent steps run in order. Automatic allowance and deployment checks
+require a signer with a provider.
 
-### Build the inputs yourself
+For manual signing or a multisig integration, use `bundle.transactions`.
+Each descriptor includes `to`, `data`, and `value` (a decimal string); convert
+`value` to `bigint` for ethers. Handle optional approval or deployment steps
+before submitting the funding or claim call.
 
-The inputs are per-payee data from the backend claims row (`sdk.payout.listClaims()`), or — for a
-Scheduled batch you just finalized — straight from the finalize result, which exposes
-`finalized.proofs` (and, for an escrow-funded batch, `finalized.escrowClaim`, below):
+## Claiming a batch payout
+
+Use `listClaims` with the payee's credentials, then pass a row to
+`claimFromRow`. It selects Scheduled or Escrow claiming and converts the
+payment amount to base units.
 
 ```ts
-const finalized = await payout.finalize(signerKey);
-const { receiver, proof } = finalized.proofs!.find((p) => p.receiver === payeeAddress)!;
+const { data: rows } = await pvium.payout.listClaims(
+  { claimStatus: 'unclaimed' },
+  { accessToken: payeeAccessToken },
+);
 
-// on-chain batch id = keccak256(abi.encodePacked(signer, batchHash))
-const batchId = keccak256(solidityPacked(['address', 'bytes32'], [signerAddress, finalized.batchHash!]));
+if (rows.length) {
+  const bundle = await pvium.payout.claimFromRow(rows[0]);
+  await bundle.send(wallet);
+}
+```
 
+When a row has multiple unclaimed payments, pass
+`claimFromRow(row, { receiver: payeeAddress })` to select one. Anyone can submit
+the transaction; funds go to the payment's `receiver`. The contract enforces
+claim timing, including any grace period; the SDK does not check it.
+
+### Build claim inputs directly
+
+Use `payout.claim` when you already have the batch ID and payment proof:
+
+```ts
 const bundle = await pvium.payout.claim({
   type: 'Scheduled',
   chain: 'base-testnet',
-  batchId,
-  receiver,
-  amount: parseUnits('1', decimals), // base units, must match the leaf
-  claimDate,                          // the leaf's claim date (unix)
+  batchId: contractBatchId,
+  receiver: payeeAddress,
+  amount: 5_000_000n,
+  claimDate, // Unix seconds
   memo: '',
-  merkleProof: proof,
-  // merkleBatchPayout resolves from settings when omitted
+  merkleProof,
 });
 
-const { hashes } = await bundle.send(payeeWallet);
+await bundle.send(wallet);
 ```
 
-Details:
-- **Timing.** The contract allows a claim only at/after `claimDate`, and before `claimDate + gracePeriod`
-  when a grace period is set. The SDK does not enforce timing — check it yourself.
-- **One token per claim.** `amount`, `claimDate`, and `memo` must exactly match what the backend hashed
-  into the leaf (the contract recomputes the leaf and checks it against `merkleProof`).
-- **Escrow/Pool.** Pass `type: 'Escrow'`, `escrowBatchPayout`, plus the escrow-only fields —
-  `scheduledBatchHash`, `merkleRoot`, `rootSignature` (the funding root signature; a
-  `timestamp:signer:signature` string is accepted and the signature part extracted), and
-  `signerAuthorization` (the batch's payout signing-key authorization, `{signingKey, transactionMax,
-  totalMax, expiration, timestamp, signature}`). These come from the claims row's `scheduledBatch`
-  (`rootSignature` from its `fundingSignature`, `signerAuthorization` from its `payoutAuth`); omit
-  `signerAuthorization` to pass the zero authorization.
-- **Escrow claim-on-behalf from finalize.** When you finalize a Scheduled batch that is funded through
-  a linked pool, the SDK already signs the escrow root signature, so `finalized.escrowClaim` carries
-  `{ escrowBatchHash, escrowBatchId, scheduledBatchHash, merkleRoot, rootSignature }`. Spread it into
-  `claim({ type: 'Escrow', ... })` with a receiver's `proofs` entry — no claims-row round-trip:
+`batchId` is the on-chain `contractBatchId`, not the API payout ID. The receiver,
+base-unit amount, claim date, and memo must match the Merkle leaf exactly.
+The SDK resolves the router and payout contract from chain settings unless
+addresses are supplied explicitly.
 
-  ```ts
-  const ec = finalized.escrowClaim!;
-  const { proof } = finalized.proofs!.find((p) => p.receiver === payeeAddress)!;
-  const bundle = await pvium.payout.claim({
-    type: 'Escrow', chain: 'base-testnet',
-    escrowBatchPayout,                 // the pool contract
-    batchId: ec.escrowBatchId,
-    scheduledBatchHash: ec.scheduledBatchHash,
-    merkleRoot: ec.merkleRoot,
-    rootSignature: ec.rootSignature,
-    receiver: payeeAddress, amount, claimDate, memo: '', merkleProof: proof,
-    // signerAuthorization only if the pool delegates to a hot payout key
-  });
-  ```
+For Pool/Escrow claims, use `type: 'Escrow'` and supply `scheduledBatchHash`,
+`merkleRoot`, `rootSignature`, and any required `signerAuthorization`.
+`claimFromRow` maps these from the row's `scheduledBatch` automatically.
+For a pool-linked Scheduled batch you finalized yourself, `finalized.proofs`
+and `finalized.escrowClaim` provide the proof and escrow fields without fetching
+a claims row. `escrowClaim.escrowBatchId` is the claim's `batchId`.
+
+The exported `payoutClaimParamsFromRow(row, receiver?)` maps a row to claim
+parameters without building or sending a transaction.
 
 ## Managing payout intents
 
@@ -670,6 +693,69 @@ Use this as an alternative to the quickstart's `plan.send(wallet)` call.
 Pass the same `{ to, value, data }` descriptors to your multisig wallet's
 transaction flow. For example, a Safe can batch `approve` and `call` so owners
 sign once.
+
+### P2ID on Solana
+
+The same `fundIdentity` call funds an identity's vault on Solana — pass
+`chain: 'solana'` (mainnet) or `'solana-testnet'` (devnet, sandbox factory).
+The vault is the identity's program-derived address; `token` is the SPL mint
+(base58), omitted for native SOL; `funder` is required because Solana
+transactions name every account they touch:
+
+```ts
+const plan = pvium.p2id.fundIdentity({
+  identityType: 'email',
+  identityValue: 'dev@example.com',
+  chain: 'solana',
+  token: usdcMint,       // SPL mint; omit to fund native SOL
+  amount: 5_000_000n,    // base units (USDC has 6 decimals on Solana too)
+  funder: funderPubkey,  // base58
+});
+
+plan.vaultAddress; // the identity's vault PDA — where the funds sit until claimed
+```
+
+The returned `P2idSolanaFundingBundle` holds one instruction instead of an EVM
+transaction (SPL transfers need no `approve`). `send` takes any Solana client
+behind a small adapter — with `@solana/web3.js` v1:
+
+```ts
+const result = await plan.send({
+  async sendInstructions(ixs) {
+    const tx = new Transaction();
+    for (const ix of ixs) {
+      tx.add(new TransactionInstruction({
+        programId: new PublicKey(ix.programId),
+        keys: ix.keys.map((k) => ({ ...k, pubkey: new PublicKey(k.pubkey) })),
+        data: Buffer.from(ix.data),
+      }));
+    }
+    return sendAndConfirmTransaction(connection, tx, [funderKeypair]);
+  },
+  async getAccountData(address) {
+    const info = await connection.getAccountInfo(new PublicKey(address));
+    return info ? new Uint8Array(info.data) : null;
+  },
+});
+// result: { signature, depositId, depositAddress }
+```
+
+One detail has no EVM analogue: each deposit's record account is a PDA seeded
+by the vault's `deposit_seq` counter, so the bundle needs that one on-chain
+value. `send` reads it through the sender's `getAccountData` (or an `rpcUrl`
+option, plain JSON-RPC) and retries automatically if two funders race on the
+same vault; pass `depositId` explicitly to build fully offline. A first-ever
+fund also needs the vault account created — `send` detects that and prepends
+the permissionless `deploy_vault` instruction in the same atomic transaction
+(the funder pays its rent).
+
+Tokens on the Token-2022 program pass `tokenProgram: SOLANA_TOKEN_2022_PROGRAM_ID`.
+Preview an identity's vault address without funding with
+`p2idSolanaAddress({ identityType, identityValue, chain })`.
+
+Claims on Solana are not in the SDK yet; `p2id.claim` with a solana chain
+throws. Deeper derivation (deposit records, verifier configs, constraint
+messages) lives in `@pvium/p2id-core/solana`.
 
 ## OAuth and user authorization
 

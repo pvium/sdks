@@ -229,10 +229,15 @@ export {
   buildP2idFundingTransaction,
   buildP2idClaimTransaction,
   encodeVaultProof,
+  p2idConstraintCommitment,
+  p2idConstraintDigest,
+  signP2idConstraint,
   DEFAULT_P2ID_REFUND_WINDOW_SECONDS,
   P2ID_FACTORY_FUNDING_ABI,
   P2ID_VAULT_CLAIM_ABI,
   P2ID_FACTORY_DEPLOY_ABI,
+  P2ID_VERIFIER_EIP712_NAME,
+  P2ID_VERIFIER_EIP712_VERSION,
 } from './p2id';
 export type {
   BuildP2idFundingTransactionParams,
@@ -240,7 +245,31 @@ export type {
   P2idClaimBundle,
   P2idClaimProof,
   P2idAttestation,
+  P2idConstraint,
+  P2idConstraintSigner,
 } from './p2id';
+export {
+  buildP2idSolanaFundingTransaction,
+  decodeVaultDepositSeq,
+  isSolanaChain,
+  p2idSolanaAddress,
+  p2idSolanaAddressForHash,
+  solanaRpcAccountReader,
+  SOLANA_TOKEN_PROGRAM_ID,
+  SOLANA_TOKEN_2022_PROGRAM_ID,
+} from './p2id-solana';
+export type {
+  BuildP2idSolanaFundingTransactionParams,
+  P2idSolanaChain,
+  P2idSolanaFundingBundle,
+  SolanaAccountMeta,
+  SolanaAccountReader,
+  SolanaBundleSendOptions,
+  SolanaFundingSendResult,
+  SolanaInstruction,
+  SolanaInstructionSender,
+  SolanaPubkey,
+} from './p2id-solana';
 export {
   buildPayoutFundingTransaction,
   p2idEnvironmentForChain,
@@ -265,3 +294,4 @@ export type {
 } from './funding';
 
 export type * from './p2id-subscriptions';
+export type * from './p2id-constraints';
