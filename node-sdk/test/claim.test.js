@@ -1,12 +1,11 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { createHash } = require('node:crypto');
 
 const {
   AbiCoder,
   Interface,
   getAddress,
-  keccak256,
-  toUtf8Bytes,
   verifyTypedData,
   Wallet,
 } = require('ethers');
@@ -127,7 +126,7 @@ test('claim: vaultAddress-only (no identity) builds claim but omits deploy', () 
 // ---- constraints ----
 
 const CHAIN_ID = 84532;
-const POLICY = keccak256(toUtf8Bytes('kyc:aml:tax'));
+const POLICY = '0x' + createHash('sha256').update('{"identity":true}').digest('hex');
 const SALT = '0x' + '77'.repeat(32);
 // Deterministic throwaway key for constraint-signing tests.
 const SIGNER = new Wallet('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
@@ -135,17 +134,30 @@ const SIGNER = new Wallet('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f
 const DOMAIN = { name: P2ID_VERIFIER_EIP712_NAME, version: P2ID_VERIFIER_EIP712_VERSION, chainId: CHAIN_ID, verifyingContract: getAddress(VERIFIER) };
 const CTYPES = { Constraint: [{ name: 'commitment', type: 'bytes32' }] };
 
-test('p2idConstraintCommitment = keccak256(abi.encode(policyHash, identityHash, salt))', () => {
+test('p2idConstraintCommitment matches the API SHA-256 canonical JSON format', () => {
   const idHash = identityHash(resolveIdentityType('email'), 'test-9988@privy.io');
   const commitment = p2idConstraintCommitment({
     policyHash: POLICY, salt: SALT, identityType: 'email', identityValue: 'test-9988@privy.io',
   });
-  const expected = keccak256(
-    AbiCoder.defaultAbiCoder().encode(['bytes32', 'bytes32', 'bytes32'], [POLICY, idHash, SALT]),
-  );
+  const preimage = `{"identityHash":"${idHash.toLowerCase()}","policyHash":"${POLICY}","salt":"${SALT}","v":1}`;
+  const expected = '0x' + createHash('sha256').update(preimage, 'utf8').digest('hex');
   assert.equal(commitment, expected);
   // identityHash passed directly gives the same commitment as type+value.
   assert.equal(p2idConstraintCommitment({ policyHash: POLICY, salt: SALT, identityHash: idHash }), expected);
+});
+
+test('p2idConstraintCommitment normalizes hex case and rejects invalid bytes32 inputs', () => {
+  const input = { policyHash: POLICY, identityHash: '0x' + 'ab'.repeat(32), salt: SALT };
+  const uppercaseHex = (value) => '0x' + value.slice(2).toUpperCase();
+  assert.equal(p2idConstraintCommitment(Object.fromEntries(
+    Object.entries(input).map(([key, value]) => [key, uppercaseHex(value)]),
+  )), p2idConstraintCommitment(input));
+  for (const field of ['policyHash', 'identityHash', 'salt']) {
+    for (const value of ['0x12', '0x' + 'gg'.repeat(32)]) {
+      assert.throws(() => p2idConstraintCommitment({ ...input, [field]: value }),
+        new RegExp(`${field} must be 32 bytes of hex`));
+    }
+  }
 });
 
 test('signP2idConstraint: raw 65-byte sig over Constraint(commitment) recovers the signer', async () => {

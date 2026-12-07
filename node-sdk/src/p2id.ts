@@ -5,7 +5,8 @@ import {
   getAddress,
   getBytes,
   hexlify,
-  keccak256,
+  sha256,
+  toUtf8Bytes,
   zeroPadValue,
 } from 'ethers';
 import {
@@ -268,9 +269,9 @@ export type P2idClaimProof = HexString | P2idAttestation;
 // (verifier, constraint, token), and a constrained bucket is claimed with `sweepBucket`, which the
 // verifier releases only once it sees a registered constraint signer's signature over the commitment.
 // The commitment is opaque to the chain. Pvium builds it as a screening commitment:
-//   commitment = keccak256(abi.encode(policyHash, identityHash, salt))
-// where `policyHash` names a policy (e.g. keccak of "kyc:aml:tax") and `salt` makes each commitment
-// unique. At claim time `constraint.signature` is a raw 65-byte EIP-712 signature over
+//   commitment = sha256(canonical({ v: 1, policyHash, identityHash, salt }))
+// where `policyHash` is the SHA-256 hash of the canonical policy and `salt` makes each commitment
+// unique. Canonical JSON sorts keys and lowercases the bytes32 hex values. At claim time `constraint.signature` is a raw 65-byte EIP-712 signature over
 // `Constraint(bytes32 commitment)` in the verifier's domain (name "PviumVerifier", version "1", the
 // chain id, the verifier address), produced by an address the verifier owner has registered as a
 // constraint signer (`isConstraintSigner`). See PviumVerifier.sol (the deployed verifier).
@@ -319,8 +320,8 @@ function resolveConstraintIdentityHash(input: {
 
 /**
  * Compute the screening commitment a payer funds a constrained deposit with:
- * `keccak256(abi.encode(policyHash, identityHash, salt))` — byte-identical to
- * `PviumVerifier.screeningCommitment`. Pass the result as `fundIdentity({ constraint })`; the same
+ * SHA-256 over canonical JSON `{ v: 1, policyHash, identityHash, salt }`, matching the Pvium API.
+ * Pass the result as `fundIdentity({ constraint })`; the same
  * `policyHash`/`salt` (and payee identity) must be used to rebuild it at claim time.
  */
 export function p2idConstraintCommitment(input: {
@@ -331,12 +332,21 @@ export function p2idConstraintCommitment(input: {
   identityValue?: string;
 }): HexString {
   const identityHash = resolveConstraintIdentityHash(input);
-  return keccak256(
-    AbiCoder.defaultAbiCoder().encode(
-      ['bytes32', 'bytes32', 'bytes32'],
-      [input.policyHash, identityHash, input.salt],
-    ),
-  ) as HexString;
+  for (const [name, value] of [
+    ['policyHash', input.policyHash],
+    ['identityHash', identityHash],
+    ['salt', input.salt],
+  ] as const) {
+    if (typeof value !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(value)) {
+      throw new Error(`${name} must be 32 bytes of hex`);
+    }
+  }
+  return sha256(toUtf8Bytes(JSON.stringify({
+    identityHash: identityHash.toLowerCase(),
+    policyHash: input.policyHash.toLowerCase(),
+    salt: input.salt.toLowerCase(),
+    v: 1,
+  }))) as HexString;
 }
 
 /** The EIP-712 digest a constraint signer signs for a commitment (`PviumVerifier.constraintDigest`). */

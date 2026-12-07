@@ -122,6 +122,19 @@ A funder can gate a deposit behind a **constraint**: the deposit sits in its own
 authorizes the commitment. Create the constraint through Pvium, fund with its commitment, and let
 Pvium clear the payee's requirements; the claim then sweeps the bucket.
 
+Constraint hashes use SHA-256 over UTF-8 canonical JSON:
+
+```text
+policyHash = sha256(canonical(policy))
+commitment = sha256(canonical({ v: 1, policyHash, identityHash, salt }))
+```
+
+Here `policy` is the normalized policy returned by the API. Canonical JSON sorts object keys;
+`policyHash`, `identityHash`, and `salt` are lowercase `0x`-prefixed 32-byte hex strings in the
+commitment payload. Its keys are serialized in this order: `identityHash`, `policyHash`, `salt`,
+`v`, with no extra whitespace. Use the commitment returned by `newConstraint`, or rebuild it
+with `p2idConstraintCommitment({ policyHash, identityHash, salt })`.
+
 ```ts
 // 1. Create the constraint: the policy the payee must satisfy. Pvium hashes it canonically
 //    (sha256 over sorted-key JSON) and derives the 32-byte commitment. Omit `policy` to require

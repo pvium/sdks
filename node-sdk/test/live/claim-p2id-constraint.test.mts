@@ -6,7 +6,7 @@
 // must authorize. On the sandbox the verifier's registered signer is the owner wallet, which is the
 // same key as PVIUM_FUNDER_PRIVATE_KEY, so this test is self-contained. It funds the identity's vault
 // with
-//   constraint = keccak256(abi.encode(policyHash, identityHash, salt))
+//   constraint = sha256(canonical({ v: 1, policyHash, identityHash, salt }))
 // then claims via `sweepBucket`, signing the verifier's EIP-712 Constraint(commitment) with the
 // registered signer. (If your funder is NOT a registered constraint signer, the claim reverts
 // InvalidConstraintSigner — register it, or sign with the registered key.)
@@ -19,7 +19,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomBytes } from 'node:crypto';
-import { Contract, JsonRpcProvider, Wallet, formatUnits, hexlify, keccak256, toUtf8Bytes } from 'ethers';
+import { Contract, JsonRpcProvider, Wallet, formatUnits, hexlify, sha256, toUtf8Bytes } from 'ethers';
 import { p2idAddress } from '@pvium/p2id-core';
 import sdkPkg from '../../dist/index.js';
 
@@ -59,7 +59,7 @@ test('live: fund a constrained P2ID deposit and claim it with a signed constrain
   const amount = 10n ** BigInt(decimals); // 1 token
 
   // A fresh policy/salt — each run funds its own constraint bucket. The registered signer is `funder`.
-  const policyHash = keccak256(toUtf8Bytes('kyc:aml:tax')) as `0x${string}`;
+  const policyHash = sha256(toUtf8Bytes('{"identity":true}')) as `0x${string}`;
   const salt = hexlify(randomBytes(32)) as `0x${string}`;
   const commitment = p2idConstraintCommitment({
     policyHash,
@@ -107,7 +107,7 @@ test('live: fund a constrained P2ID deposit and claim it with a signed constrain
   const constraint = await signP2idConstraint({
     verifier: verifierAddr,
     chainId,
-    signer: funder, // the approver named in the commitment
+    signer: funder, // a registered constraint signer
     policyHash,
     salt,
     identityType: 'email',

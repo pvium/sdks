@@ -4,8 +4,9 @@ import { ApiMeta, PaginationMeta } from './types';
  * Compliance constraints for P2ID deposits (`/v1/p2id/constraints`).
  *
  * A payer who needs strict compliance creates a constraint for the payee's identity. Pvium hashes
- * the policy canonically (sha256 over sorted-key JSON) and derives the 32-byte commitment the
- * deposit is funded with. The payee then clears the requirements through Pvium (KYC, AML and
+ * the normalized policy with SHA-256 over canonical JSON, then computes the funded commitment as
+ * `sha256(canonical({ v: 1, policyHash, identityHash, salt }))`. Canonical JSON sorts object keys;
+ * the three bytes32 hex values in the commitment payload are lowercase. The payee then clears the requirements through Pvium (KYC, AML and
  * sanctions screening, tax forms); once every requirement has passed, Pvium's registered
  * constraint signer releases the commitment and the claim sweeps the bucket.
  */
@@ -125,7 +126,7 @@ export interface P2idComplianceConstraint {
   identityValue?: string;
   policy?: Record<string, unknown>;
   policyCanonical?: string;
-  /** Canonical JSON whose sha256 is the commitment. */
+  /** Sorted-key JSON `{ v: 1, policyHash, identityHash, salt }` whose UTF-8 SHA-256 is the commitment. */
   commitmentPreimage?: string;
   salt?: string;
   /** What to share with the payee (P2ID URI parameters). */
